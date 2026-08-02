@@ -458,11 +458,25 @@ try{ showView(localStorage.getItem('slimpdm-view')||'table'); }catch(e){ showVie
 """
 
 
+def _config_css() -> str:
+    """
+    The project's own accent and color scheme, appended to the base sheet.
+
+    Baked into the FILE, not injected when served, because a generated page is
+    meant to survive being zipped and mailed and should look like the project
+    it came from wherever it is opened.
+    """
+    from . import config
+
+    css = config.css()
+    return ("\n" + css) if css else ""
+
+
 def _page(title: str, body: str, script: str = "") -> str:
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{_esc(title)}</title><style>{CSS}</style></head><body>
+<title>{_esc(title)}</title><style>{CSS}{_config_css()}</style></head><body>
 {body}
 {f'<script>{script}</script>' if script else ''}
 </body></html>
@@ -1243,7 +1257,10 @@ def run(directory: str, out: str | None = None, thumb: int = 400,
     outdir.mkdir(parents=True, exist_ok=True)
 
     # Once per run, not once per page, and printed once. See _OFFERS.
-    from . import vendors as vendorsmod
+    from . import config as configmod, vendors as vendorsmod
+
+    for prob in configmod.load(force=True).get("_problems") or []:
+        print(f"  config: {prob}")
 
     _OFFERS[0], vproblems = vendorsmod.load()
     for prob in vproblems:

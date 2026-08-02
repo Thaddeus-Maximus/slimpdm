@@ -139,6 +139,18 @@ def _stale(src: Path, out: Path) -> bool:
         return True
     if Path(__file__).with_name("site.py").stat().st_mtime > page:
         return True
+    # The project's colors are baked INTO each generated file, so editing the
+    # config has to invalidate them too. Without this the server's own pages
+    # pick up a new accent immediately and every browsed vault page keeps the
+    # old one -- which reads as "the setting does not work".
+    from . import config as configmod
+
+    for cfg in configmod.present():
+        try:
+            if cfg.stat().st_mtime > page:
+                return True
+        except OSError:
+            continue
     for p in src.rglob("*.yaml"):
         try:
             if p.stat().st_mtime > page:
@@ -204,8 +216,9 @@ def _with_nav(data: bytes, name: str, target: Path, out: Path) -> bytes:
             r'<span class="fetch-slot" data-patch="([^"]+)"></span>',
             lambda m: (
                 f'<div class="bar"><a class="runmerge" href="/fetchpatch/{m.group(1)}">'
-                "fetch this patch&hellip;</a>"
-                '<span class="note">writes every file this patch froze into '
+                "snapshot the tree here&hellip;</a>"
+                '<span class="note">the working state as of this patch &mdash; it '
+                "and all its priors, de-versioned so SolidWorks can open them, into "
                 f"<code>tmp/{m.group(1)}</code></span></div>"
             ),
             text,
@@ -266,12 +279,26 @@ async function act(url, body, what){
 """
 
 
+def _config_css() -> str:
+    """
+    The project's colors, re-read on every request.
+
+    Unlike the generated pages, this one is cheap to re-read and the reason to
+    is obvious: you edit slimpdm.config.json to see what a color looks like,
+    and having to restart the server to find out defeats the exercise.
+    """
+    from . import config
+
+    css = config.css(config.load(force=True))
+    return ("\n" + css) if css else ""
+
+
 def _page(title: str, body: str, script: str = "", refresh: int = 0,
           crumbs=None, jobs_here: bool = False) -> bytes:
     meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
     return (f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}
-<title>{_esc(title)}</title><style>{CSS}</style></head><body>
+<title>{_esc(title)}</title><style>{CSS}{_config_css()}</style></head><body>
 {nav(crumbs or [(None, paths.label())], jobs_here)}
 {body}
 <script>{CONFIRM_JS}{script}</script></body></html>""").encode("utf-8")
@@ -304,16 +331,17 @@ def page_index() -> bytes:
 
     specs = "".join(
         f'<div class="row"><span class="name"><a href="/spec/{_esc(_relspec(p))}">'
-        f"{_esc(p.parent.name)}/{_esc(p.name)}</a></span>"
+        f"{_esc(_relspec(p))}</a></span>"
         f'<span class="meta">{len(_spec_sources(p))} sources</span>'
         f'<a class="btn" href="/spec/{_esc(_relspec(p))}">edit &amp; run</a></div>'
         for p in api.specs()
-    ) or '<p class="note">no build specs found in cad/ or cad-v5/</p>'
+    ) or ('<p class="note">no build specs yet &mdash; a build spec is any YAML '
+          'file with a <code>sources:</code> list, anywhere in the project</p>')
 
-    # Every directory holding CAD, not a hardcoded pair -- `cad-v6` should
-    # appear the day it is created, without editing this file. An <option>'s
-    # LABEL is its text content, not its value: written value-only they render
-    # as a dropdown of blank rows, which is exactly how this shipped once.
+    # Every directory holding CAD, discovered -- a new generation should appear
+    # the day it is created, without editing this file. An <option>'s LABEL is
+    # its text content, not its value: written value-only they render as a
+    # dropdown of blank rows, which is exactly how this shipped once.
     opts = "".join(
         f'<option value="{_esc(d)}">{_esc(d)} ({n} files)</option>'
         for d, n in _cad_dirs()
@@ -323,9 +351,19 @@ def page_index() -> bytes:
     # command. Both halves carry information -- WHICH project, and that this is
     # the server rather than a page someone generated and mailed you -- and a
     # browser tab shows enough of it to tell two open trees apart.
+    # Reported, not ignored. A config file that silently does nothing is the
+    # thing the whole validate-and-complain path exists to avoid, and this is
+    # the page you are looking at when you edit it.
+    from . import config as configmod
+
+    cfgbad = "".join(
+        f'<p class="warn">config: {_esc(x)}</p>'
+        for x in (configmod.load(force=True).get("_problems") or [])
+    )
+
     return _page(prompt(), crumbs=[(None, paths.label())],
                  body=f"""<h1 class="prompt"><span class="cwd">{_esc(paths.label())}</span>
-<span class="sigil">~$</span> slimpdm server</h1>{banner}
+<span class="sigil">~$</span> slimpdm server</h1>{cfgbad}{banner}
 <h2>Vault</h2>{vault_row}
 <h2>Builds</h2>{builds}
 <h2>Build specs</h2>{specs}
@@ -375,20 +413,29 @@ def prompt() -> str:
 
 def _cad_dirs() -> list:
     """
-    (name, file count) for every top-level directory holding CAD.
+    (relative path, file count) for every directory holding CAD, at any depth.
 
-    Discovered rather than listed, so `cad-v6` shows up the day it exists. It
-    is also the whitelist `_new_spec` checks `dir` against -- one source for
-    both, so the dropdown and the guard cannot disagree.
+    Discovered rather than listed, so a new generation shows up the day it
+    exists and no directory name is written down anywhere. It is also the
+    whitelist `_new_spec` checks `dir` against -- one source for both, so the
+    dropdown and the guard cannot disagree.
+
+    The tool's own output is skipped: `build/` holds copies of every source
+    file in the closure, and offering it as a place to put a build spec would
+    be offering to build from a build.
     """
+    root = paths.repo_root()
     out = []
-    for q in sorted(paths.repo_root().iterdir()):
-        if not q.is_dir() or q.name.startswith("."):
+    for q in sorted(root.rglob("*")):
+        if not q.is_dir():
             continue
-        n = sum(1 for f in q.glob("*.SLD*")
-                if f.suffix.upper() in (".SLDASM", ".SLDPRT"))
+        rel = q.relative_to(root)
+        if any(part in api.NOT_SPEC_DIRS or part.startswith(".") for part in rel.parts):
+            continue
+        n = sum(1 for f in q.iterdir()
+                if f.is_file() and f.suffix.upper() in (".SLDASM", ".SLDPRT"))
         if n:
-            out.append((q.name, n))
+            out.append((rel.as_posix(), n))
     return out
 
 
@@ -579,39 +626,59 @@ document.getElementById('q').addEventListener('keydown', e => {
 
 
 def page_fetch_patch(name: str) -> bytes:
-    """Confirm where a patch's files go before writing several hundred of them."""
+    """Confirm what a snapshot contains before writing several hundred files."""
     from . import fetch as fetchmod, vault as vaultmod
 
     if name not in api.patches():
         return None
-    patch = paths.vault_dir() / name
-    meta = vaultmod.patch_meta(patch)
-    revs = meta.get("revisions") or []
-    nfiles = sum(1 for f in patch.iterdir() if f.is_file())
+    meta = vaultmod.patch_meta(paths.vault_dir() / name)
+    snap = vaultmod.snapshot(name)
+    every = vaultmod.snapshot(name, all_revs=True)
+    older = len(every) - len(snap)
+    applied = [p.name for p in vaultmod.patch_dirs()]
+    applied = applied[:applied.index(name) + 1]
+
     default = fetchmod.patch_dest(name)
     try:
         shown = default.relative_to(paths.repo_root()).as_posix()
     except ValueError:
         shown = default.as_posix()
 
-    return _page(f"fetch {name}", f"""<h1>fetch {_esc(name)}</h1>
-<p class="note">{_esc(meta.get("created") or "")} &middot; {len(revs)} revision(s)
-&middot; {nfiles} files{" &middot; " + _esc(meta.get("note")) if meta.get("note") else ""}</p>
+    return _page(f"snapshot {name}", f"""<h1>snapshot at {_esc(name)}</h1>
+<p class="note">{_esc(meta.get("created") or "")}
+{" &middot; " + _esc(meta.get("note")) if meta.get("note") else ""}</p>
+<ul class="stats">
+  <li><b>{len(snap)}</b><span>parts</span></li>
+  <li><b>{len(applied)}</b><span>patches applied</span></li>
+  <li><b>{older}</b><span>superseded revisions</span></li>
+</ul>
+<p class="note">This writes the working state <b>as of</b> this patch &mdash; it
+and every patch before it, not just what this one froze. A patch on its own is a
+delta: one revised bracket in a directory is not something you can open.
+Filenames are the <b>originals</b>, so SolidWorks resolves them.</p>
 <div class="bar">
   <label>into <input id="into" size="42" value="{_esc(shown)}"></label>
-  <button class="go" onclick="go()">fetch</button>
+  <button class="go" onclick="go()">write it</button>
 </div>
-<p class="note">Blobs keep their vault names (<code>PN.V6.SLDPRT</code>), not the
-original filenames. A patch is a record of one merge, not a working set &mdash;
-the revisions in it need not form a complete assembly. For an assembly and
-everything it pins, fetch the assembly instead. Files are written read-only.</p>""",
+<div class="bar">
+  <label><input type="checkbox" id="allrevs"{" disabled" if not older else ""}>
+  also write the {older} superseded revision(s)</label>
+  <span class="note">into <code>superseded/</code>, keeping their versioned
+  names &mdash; two revisions of one part cannot both be called
+  <code>SC-0250.SLDPRT</code>, which is the whole reason the working set is
+  de-versioned</span>
+</div>
+<p class="note">Files are written read-only: what comes out of a write-once
+vault is a historical record, and saving over one produces a file belonging to
+no revision.</p>""",
         crumbs=[("/", paths.label()), ("/browse/vault/patches.html", "patches"),
                 (None, name)],
         script="""
 function go(){
+  const all = document.getElementById('allrevs').checked;
   act('/api/fetch-patch',
-      {name: %s, into: document.getElementById('into').value.trim()},
-      'Write this patch out?');
+      {name: %s, into: document.getElementById('into').value.trim(), all_revs: all},
+      'Write this snapshot out?');
 }
 """ % json.dumps(name))
 
@@ -1005,10 +1072,12 @@ class Handler(BaseHTTPRequestHandler):
         if name not in api.patches():
             return self._json({"error": f"no such patch: {name}"}, 400)
         into = (body.get("into") or "").strip()
+        all_revs = bool(body.get("all_revs"))
         job = jobs.RUNNER.submit(
-            "fetch-patch", f"fetch patch {name}",
-            lambda: api.fetch_patch(name, into),
-            {"name": name, "into": into or str(_patch_dest(name))},
+            "fetch-patch", f"snapshot at {name}",
+            lambda: api.fetch_patch(name, into, all_revs=all_revs),
+            {"name": name, "into": into or str(_patch_dest(name)),
+             "all_revs": all_revs},
         )
         return self._json({"job": job.id})
 

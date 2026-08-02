@@ -1,7 +1,7 @@
 """
 Rolling a nested BOM up into a number: weight, cost, count.
 
-One traversal, parameterised by what a single part is worth, because weight and
+One traversal, parameterized by what a single part is worth, because weight and
 cost differ in exactly one respect and it is worth naming:
 
   - **Weight is measured, cost is accumulated.** SolidWorks computes an
@@ -39,7 +39,7 @@ def weight_lb(rec: dict) -> Optional[float]:
     """
     A record's own weight in pounds, or None if it has none we can trust.
 
-    None rather than 0.0 on an unrecognised unit: a number whose unit we cannot
+    None rather than 0.0 on an unrecognized unit: a number whose unit we cannot
     name is not a weight, and the whole point of carrying units through the
     index was to stop guessing that a bare figure means pounds.
     """

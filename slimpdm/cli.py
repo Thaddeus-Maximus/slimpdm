@@ -145,11 +145,15 @@ def main(argv=None) -> int:
 
     fp = sub.add_parser(
         "fetch-patch",
-        help="copy out everything ONE patch froze (default: tmp/<patch>)",
+        help="the working state AS OF a patch -- it and all its priors "
+             "(default: tmp/<patch>)",
     )
     fp.add_argument("name", help="patch directory name, e.g. 2026AUG01-1040-v5-seed")
     fp.add_argument("into", nargs="?", default="",
                     help="output directory (default: tmp/<patch name>)")
+    fp.add_argument("--all-revs", dest="all_revs", action="store_true",
+                    help="also write superseded revisions into superseded/, "
+                         "keeping their versioned names")
 
     st = sub.add_parser(
         "site", help="write browsable pages for a staging directory or the vault"
@@ -348,7 +352,7 @@ def main(argv=None) -> int:
     if args.cmd == "fetch-patch":
         from . import api
 
-        return api.fetch_patch(args.name, args.into)
+        return api.fetch_patch(args.name, args.into, all_revs=args.all_revs)
 
     if args.cmd == "site":
         from . import api

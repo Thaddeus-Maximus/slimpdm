@@ -56,27 +56,45 @@ def looks_like_spec(arg: str) -> bool:
 
 def find(path: str) -> Path:
     """
-    Resolve a spec path as typed, then relative to the repo, then in `cad/`.
+    Resolve a spec path as typed, then relative to the project, then anywhere.
 
-    So all three of these work, and none of them is a guess about what the user
-    meant -- the first hit wins and the search order is shortest-surprise:
+    So all of these work, and none is a guess about what was meant -- the first
+    hit wins and the order is shortest-surprise:
 
-        slimpdm compile cad/V6TEST.build.yaml     (from anywhere)
-        slimpdm compile V6TEST.build.yaml         (from cad/)
-        slimpdm compile V6TEST.build.yaml         (from hardware/)
+        slimpdm compile cad/V6TEST.build.yaml     (a path, from anywhere)
+        slimpdm compile V6TEST.build.yaml         (from the directory holding it)
+        slimpdm compile V6TEST.build.yaml         (from the project root)
+
+    The last resort is a search of the project for a spec of that NAME. Which
+    directories hold CAD is the project's business -- it is not this module's
+    place to know two of them by heart, and a bare filename failing because the
+    spec lives in a third is a rule nobody can see.
     """
     p = Path(path)
-    candidates = [p] if p.is_absolute() else [
-        Path.cwd() / p,
-        paths.repo_root() / p,
-        paths.repo_root() / "cad" / p,
-        paths.repo_root() / "cad-v5" / p,
-    ]
-    for c in candidates:
+    if p.is_absolute():
+        if p.is_file():
+            return p.resolve()
+        raise FileNotFoundError(f"no such build spec: {path}")
+
+    for c in (Path.cwd() / p, paths.repo_root() / p):
         if c.is_file():
             return c.resolve()
+
+    from . import api
+
+    matches = [q for q in api.specs() if q.name == p.name]
+    if len(matches) == 1:
+        return matches[0].resolve()
+    if len(matches) > 1:
+        # Ambiguous, so say which ones rather than picking. Two generations
+        # each holding a `V6.build.yaml` is a normal thing to have.
+        where = ", ".join(q.relative_to(paths.repo_root()).as_posix() for q in matches)
+        raise FileNotFoundError(
+            f"{p.name} is ambiguous -- {len(matches)} of them: {where}. Give a path."
+        )
     raise FileNotFoundError(
-        f"no such build spec: {path} (looked in ., the repo root, cad/ and cad-v5/)"
+        f"no such build spec: {path} (looked here, at the project root, and "
+        f"anywhere in {paths.repo_root().name} for a file of that name)"
     )
 
 

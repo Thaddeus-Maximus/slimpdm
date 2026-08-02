@@ -2,7 +2,7 @@
 `slimpdm compare <dir>` -- diff a staged export against the vault.
 
 The review gate. V3's only defence against shipping a wrong revision was a
-check that ran *after* materialising files; here the diff is an explicit step
+check that ran *after* materializing files; here the diff is an explicit step
 you read before anything is written.
 
 The case this exists for is **content changed, REV didn't** -- you edited a

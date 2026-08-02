@@ -174,6 +174,45 @@ def resolve(vault: Optional[Path] = None) -> dict:
     return out
 
 
+def snapshot(upto: str, vault: Optional[Path] = None, all_revs: bool = False) -> dict:
+    """
+    The vault as it stood the moment `upto` was merged.
+
+    {(pn, rev): Rev} over the patches up to AND INCLUDING `upto`, later patches
+    winning the same key exactly as `resolve` does -- and then, unless
+    `all_revs`, only the highest revision of each part number survives.
+
+    This is what "write a patch out" has to mean. A patch on its own is the
+    delta: merging one revised bracket produces a patch holding one bracket,
+    and a directory containing one bracket is not something you can open. The
+    useful artifact is the working state at that moment, which is this patch
+    stacked on every patch before it.
+
+    Ordered by patch TIME, not by name -- see patch_time. AUG sorts before DEC
+    which sorts before FEB, so a lexical cut would take a snapshot of the wrong
+    set of patches and look entirely plausible doing it.
+    """
+    v = vault or paths.vault_dir()
+    ordered = patch_dirs(v)
+    names = [p.name for p in ordered]
+    if upto not in names:
+        raise KeyError(upto)
+    cut = names.index(upto) + 1
+
+    out: dict = {}
+    for patch in ordered[:cut]:
+        for r in _scan(patch):
+            out[(r.pn, r.rev)] = r
+    if all_revs:
+        return out
+
+    latest: dict = {}
+    for (pn, rev), r in out.items():
+        if pn not in latest or (rev or 0) > (latest[pn][0] or 0):
+            latest[pn] = (rev, r)
+    return {(pn, rev): r for pn, (rev, r) in latest.items()}
+
+
 def superseded(vault: Optional[Path] = None) -> list:
     """Revisions displaced by a later patch -- i.e. what redlines replaced."""
     seen: dict = {}

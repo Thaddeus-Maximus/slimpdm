@@ -73,7 +73,14 @@ slimpdm server                                        # all of it, from a browse
 ```
 
 A build spec names a release and its sources, so the usual form is
-`slimpdm compile cad/V6TEST.build.yaml` → `build/V6TEST`.
+`slimpdm compile V6TEST.build.yaml` → `build/V6TEST`.
+
+**A build spec is any YAML file with a `sources:` list**, anywhere in the
+project. Not a blessed directory and not a required filename — which folders
+hold CAD is the project's business and changes as generations come and go.
+Everything except the tool's own output (`build/`, `vault/`, `tmp/`, `vendors/`)
+is searched, and a bare filename resolves by search, saying so if two of them
+match.
 
 A staging directory is the unit of work, and it is also a perfectly good deliverable on
 its own — for a development release, `compile` alone is the whole job.
@@ -196,6 +203,28 @@ an unchanged project is byte-identical and reads as unchanged. Backups,
 autosaves and `.kicad_prl` are excluded — they change without the design
 changing.
 
+### `fetch-patch`
+
+```bash
+slimpdm fetch-patch 2026AUG01-1536-test            # -> tmp/<patch>
+slimpdm fetch-patch 2026AUG01-1536-test --all-revs
+```
+
+Writes the working state **as of** a patch — it and every patch before it, not
+just what that one froze. A patch on its own is a delta: merging one revised
+bracket produces a patch holding one bracket, and a directory containing one
+bracket is not something anyone can open.
+
+**Filenames are the originals.** The vault names blobs `SC-0250.V6.SLDPRT`
+because a part number, not a filename, identifies a revision — but SolidWorks
+resolves references by the name recorded inside the parent assembly, so a
+directory of `.V6.SLDPRT` files opens as a pile of broken references.
+
+Only the newest revision of each part, because two revisions cannot both be
+called `SC-0250.SLDPRT`. `--all-revs` puts the superseded ones in
+`superseded/`, keeping their versioned names — they are there to be read, not
+opened.
+
 ### `weight` and `cost`
 
 ```bash
@@ -247,6 +276,32 @@ Vendor files are not in the vault, deliberately. A price is not a revision: it
 changes without the part changing, and freezing it write-once would mean a new
 revision of a bolt every time a quote expired.
 
+### `slimpdm.config.json`
+
+Optional, in the project root. `.yaml` and `.yml` are read too.
+
+```json
+{ "color": "0000A0", "color-scheme": "light" }
+```
+
+`color` is the accent — links, the header bar, the primary buttons; the `#` is
+optional. `color-scheme` is `light`, `dark`, or `auto` (default, follows the
+browser).
+
+**The color is used exactly as given, in both schemes.** It briefly lightened it
+for dark mode on the theory that a hex which reads well on white is too dark on
+near-black — often true, and beside the point: `0000A0` came back as `#5959c1`
+and the setting looked broken. A config value the tool improves on is a config
+value you cannot use.
+
+It exists because one installation serves several trees and every page in every
+one of them otherwise looks identical. Two browser windows open on two projects
+is the normal case.
+
+Scope is deliberately tiny and stays that way: an unknown key is **reported**,
+not ignored, so a typo says so. Anything that changes *behavior* belongs on the
+command line or in a build spec, where it is visible when it matters.
+
 ## Two front ends, one interface
 
 `api.py` is the only place an operation is orchestrated — resolving a build
@@ -292,6 +347,7 @@ The tree slimpdm is *run against*:
   vault/                write-once -- patches
   build/                staging directories, rebuilt at will
   tmp/                  where `fetch-patch` lands by default
+  slimpdm.config.json   optional: accent color, color scheme
   vendors/              purchased-part pricing, editable, NOT versioned
 ```
 
@@ -325,6 +381,7 @@ slimpdm/
       kicad.py          KiCAD projects as parts
       rollup.py         nested-BOM traversal: weight, cost, counts
       vendors.py        price structures, and picking the cheapest offer
+      config.py         slimpdm.config.json -- accent color and scheme
       store.py          hashing, and YAML/JSON index reading and writing
 ```
 
@@ -351,7 +408,7 @@ flat pattern". One of them indexed all 122 parts of an assembly with empty BOMs 
 
 `ExportToDWG2` routinely writes a perfectly good flat pattern and returns `False`; `SaveAs`
 does the same on large assembly drawings. `_verdict` decides from the file on disk. This is
-SolidWorks behaviour, not a marshalling artefact — it survived the move to comtypes.
+SolidWorks behavior, not a marshalling artifact — it survived the move to comtypes.
 
 Related, and measured: **SolidWorks writes STEP in inches**
 (`CONVERSION_BASED_UNIT('INCH')`). A bounding-box check assuming millimetres will conclude
@@ -373,8 +430,16 @@ a 2 lb steel bracket is 2.5 mm long.
 
 ### next
 
+- [x] respect a slimpdm.config.json file in the root dir with these properties: `color` (accent, `#` optional) and `color-scheme` (light/dark/auto). `.yaml` accepted too. Editing it invalidates the generated pages, which bake it in.
+- [x] writing patches out is now a **snapshot**: that patch and all priors, de-versioned to the original filenames so SolidWorks can open them, newest revision of each part only, with a checkbox to also write superseded ones into `superseded/`.
+- [x] build specs are found anywhere in the project, by content (`sources:`), not in a hardcoded list of folders.
+
+
+### pause
+
 - [ ] Vendor data is one round of design, not a finished system. No on-hand stock, no reservations, no currency conversion (a mixed-currency total refuses to label itself rather than adding dollars to euros), no quote expiry, no "who did we actually buy from last time".
 - [ ] `cost` prices leaves only, so a subassembly you *buy* is priced correctly only because it has no BOM in the index. If a bought subassembly ever gets one, it will be priced as though it were made.
 - [ ] KiCAD is a zip and nothing more — no netlist parsing, no BOM extraction, so a board contributes no line items to the cost of the assembly holding it.
 - [ ] Job history is per-process; restarting the server loses it.
 - [ ] `fetch --open` verification reads `IComponent2::GetPathName`, which returns the *stored* reference rather than where a document loaded from, so it cannot tell a real containment failure from a stale path.
+

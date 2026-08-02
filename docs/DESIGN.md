@@ -60,7 +60,7 @@ Artifacts are rendered from the staging copies, not from the CAD tree, so a stra
 
 `--release-date` takes `YYYY-MM-DD` or `DDMONYYYY` and **refuses anything else**, at the front end, before SolidWorks opens. A misparsed date prints a wrong release date onto every drawing in the build and nothing downstream would ever question it.
 
-Drawn and released take the same values because the release *is* the drawing event for this tree; the older drawings have no separate draughtsman to credit. The drawing is closed without saving, so the on-disk SLDDRW is untouched — verified by mtime on every test.
+Drawn and released take the same values because the release *is* the drawing event for this tree; the older drawings have no separate draftsman to credit. The drawing is closed without saving, so the on-disk SLDDRW is untouched — verified by mtime on every test.
 
 Three of these are decisions rather than mechanics:
 

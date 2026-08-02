@@ -34,7 +34,7 @@ def resolve_targets(
     """
     (sources, output, spec) from what was asked for.
 
-    A build spec is recognised by extension -- CAD is `.SLDASM`/`.SLDPRT`, so
+    A build spec is recognized by extension -- CAD is `.SLDASM`/`.SLDPRT`, so
     there is nothing to disambiguate. Raises `Refused` rather than printing,
     because one caller wants a message on stdout and the other wants it in a
     response body.
@@ -162,11 +162,11 @@ def fetch(target: str, into: str, open_sw: bool = False) -> int:
     return fetchmod.run(target, into, open_sw=open_sw)
 
 
-def fetch_patch(name: str, into: str = "") -> int:
-    """Everything ONE patch froze, into a directory. Defaults to tmp/<name>."""
+def fetch_patch(name: str, into: str = "", all_revs: bool = False) -> int:
+    """The working state as of a patch -- it and all its priors. tmp/<name>."""
     from . import fetch as fetchmod
 
-    return fetchmod.run_patch(name, into)
+    return fetchmod.run_patch(name, into, all_revs=all_revs)
 
 
 def kicad(project: str, out: str = "", name: str = "") -> int:
@@ -258,15 +258,58 @@ def builds() -> list:
     return out
 
 
+# Directories that hold the tool's OWN output. A staging directory is full of
+# `<pn>.yaml` records and `EXPORT.yaml`, and walking into it would list a
+# hundred and seventy files that are not build specs.
+NOT_SPEC_DIRS = {"build", "vault", "tmp", "vendors", "__pycache__", ".git"}
+NOT_SPEC_NAMES = {"export.yaml", "patch.yaml", "manifest.yaml",
+                  "derive-manifest.yaml", "slimpdm.config.yaml",
+                  "slimpdm.config.yml", "slimpdm.yaml"}
+
+
+def is_spec(p: Path) -> bool:
+    """
+    Does this YAML file declare a build?
+
+    By CONTENT -- a `sources:` list -- not by where it lives or what it is
+    called. Naming it `*.build.yaml` is the convention and reads well, but a
+    spec is a spec because of what is in it, and a rule that says otherwise
+    means a file that works from the command line is invisible in the browser.
+    """
+    import yaml
+
+    if p.suffix.lower() not in (".yaml", ".yml") or p.name.lower() in NOT_SPEC_NAMES:
+        return False
+    try:
+        if p.stat().st_size > 64 * 1024:
+            return False        # a spec is a short list; anything huge is not one
+        data = yaml.safe_load(p.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return isinstance(data, dict) and bool(data.get("sources"))
+
+
 def specs() -> list:
-    """Build specs anywhere in the CAD directories."""
+    """
+    Every build spec in the project, wherever it lives.
+
+    Walks the whole tree rather than a list of blessed directories. Which
+    folders hold CAD is the project's business and changes as generations come
+    and go; a front end that only shows specs from the two names someone
+    hardcoded is a front end that quietly hides your work.
+
+    The tool's own output directories are skipped -- see NOT_SPEC_DIRS -- and
+    everything else is decided by reading the file.
+    """
     root = paths.repo_root()
     out = []
-    for sub in ("cad", "cad-v5"):
-        d = root / sub
-        if d.is_dir():
-            out += sorted(d.glob("*.yaml")) + sorted(d.glob("*.yml"))
-    return [p for p in out if p.name.lower() != "export.yaml"]
+    for p in root.rglob("*.y*ml"):
+        rel = p.relative_to(root)
+        if any(part in NOT_SPEC_DIRS or part.startswith(".") for part in rel.parts[:-1]):
+            continue
+        if is_spec(p):
+            out.append(p)
+    return sorted(out, key=lambda q: (q.parent.as_posix(), q.name))
 
 
 def vault_ready() -> bool:

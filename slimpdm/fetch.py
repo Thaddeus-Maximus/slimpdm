@@ -250,68 +250,143 @@ def _verify(out: Path, closure: dict, pn: str, rev: int, problems: list) -> int:
     return 1 if problems else 0
 
 
-# -- a whole patch ---------------------------------------------------------
+# -- a snapshot at a patch -------------------------------------------------
 
 def patch_dest(name: str) -> Path:
-    """Where a patch fetch lands by default: `tmp/<patch name>`."""
+    """Where a patch snapshot lands by default: `tmp/<patch name>`."""
     return paths.repo_root() / "tmp" / name
 
 
-def run_patch(name: str, into: str = "") -> int:
+SUPERSEDED = "superseded"
+
+
+def run_patch(name: str, into: str = "", all_revs: bool = False) -> int:
     """
-    Copy out everything ONE patch froze.
+    Write out the working state **as of** a patch: it and every patch before it.
 
-    Deliberately not `fetch`. `fetch` answers "give me this assembly and
-    everything it pins", walking revisions across the whole vault; this answers
-    "what did that merge actually put in", which is a different question and
-    usually the one you have when reading the patches page.
+    Not the patch's own contents. A patch is a delta -- merging one revised
+    bracket produces a patch holding one bracket, and a directory containing
+    one bracket is not something anyone can open. What you want when you point
+    at a moment in the vault's history is the tree as it stood at that moment,
+    which is that patch stacked on all its priors.
 
-    Blobs keep their VAULT names (`SC-0250.V6.SLDPRT`), not the original
-    filenames `fetch` restores. A patch is a record of an act, not a working
-    set: the revisions in it may not even form a complete assembly, and two
-    part numbers backed by one source file would collide on the original name
-    with nothing to arbitrate. `<pn>.V<rev>` is unambiguous by construction.
+    **Files are de-versioned.** The vault names blobs `SC-0250.V6.SLDPRT`
+    because a part number, not a filename, identifies a revision; but
+    SolidWorks resolves references by the name recorded inside the parent
+    assembly, so a directory of `.V6.SLDPRT` files opens as a pile of broken
+    references. `files[].name` carries the original, and that is what lands.
+
+    Only the newest revision of each part, because two revisions of one part
+    cannot both be called `SC-0250.SLDPRT`. `all_revs` additionally writes the
+    superseded ones into `superseded/`, keeping their versioned names -- they
+    are there to be read, not opened, and putting them beside the working set
+    would break the very thing de-versioning is for.
     """
     vault = paths.vault_dir()
-    match = [p for p in vaultmod.patch_dirs(vault) if p.name == name]
-    if not match:
+    known = [p.name for p in vaultmod.patch_dirs(vault)]
+    if name not in known:
         print(f"no such patch: {name}")
-        known = [p.name for p in vaultmod.patch_dirs(vault)]
         if known:
             print("  the vault holds: " + ", ".join(known[-5:]))
         return 2
-    patch = match[0]
 
     out = Path(into) if into else patch_dest(name)
     if not out.is_absolute():
         out = paths.repo_root() / out
-    out.mkdir(parents=True, exist_ok=True)
 
-    meta = vaultmod.patch_meta(patch)
-    revs = meta.get("revisions") or []
-    written, placed = 0, []
-    for src in sorted(patch.iterdir()):
-        if not src.is_file():
-            continue
-        dst = out / src.name
-        _unfreeze(dst)
-        shutil.copy2(src, dst)
-        placed.append(dst)
-        written += 1
+    snap = vaultmod.snapshot(name, vault)
+    older = {}
+    if all_revs:
+        every = vaultmod.snapshot(name, vault, all_revs=True)
+        older = {k: v for k, v in every.items() if k not in snap}
 
-    # Same rule as `fetch`: what comes out of a write-once vault is a
-    # historical record, and saving over one produces a file belonging to no
-    # revision. PATCH.yaml is the patch's own bookkeeping and is left writable
-    # so a re-fetch into the same directory does not fail on it.
-    for p in placed:
-        if p.name.lower().startswith(vaultmod.PATCH_FILE.lower()):
-            continue
-        _freeze(p)
+    problems: list = []
 
-    print(f"{patch.name}: {len(revs)} revision(s), {written} files")
+    # One filename can back several part numbers -- HHCS.SLDPRT is SC-0303,
+    # SC-0304 and SC-0305 -- so the set can hold exactly one copy of it and
+    # those revisions must have frozen identical bytes. If they did not, no
+    # directory can satisfy the assembly and saying so beats writing one of
+    # them and hoping. Same check `fetch` makes, for the same reason.
+    by_source: dict = {}
+    for (pn, rev), r in snap.items():
+        for f in r.record.get("files", []):
+            by_source.setdefault(f["name"], {}).setdefault(
+                f.get("sha256"), []).append(f"{pn}.V{rev}")
+    for fname, hashes in sorted(by_source.items()):
+        if len(hashes) > 1:
+            detail = "; ".join(
+                f"{h[:8] if h else '?'} <- {', '.join(sorted(v))}"
+                for h, v in hashes.items())
+            problems.append(
+                f"IRRECONCILABLE {fname}: {len(hashes)} different versions at once -- {detail}")
+
+    meta = vaultmod.patch_meta(vault / name)
+    print(f"{name}: snapshot of {len(snap)} part(s)"
+          + (f" + {len(older)} superseded" if older else ""))
     if meta.get("note"):
         print(f"  note: {meta['note']}")
-    if meta.get("redline"):
-        print("  this patch REPLACED bytes frozen by an earlier one")
-    print(f"\nwrote {written} files to {out} (read-only)")
-    return 0
+    print(f"  {len(known[:known.index(name) + 1])} patch(es) applied, "
+          f"{len(by_source)} distinct files")
+    if problems:
+        for prob in problems[:20]:
+            print(f"  {prob}")
+        print()
+        print("refusing to write an inconsistent set.")
+        return 1
+
+    out.mkdir(parents=True, exist_ok=True)
+    placed: list = []
+    seen: set = set()
+    for (pn, rev), r in sorted(snap.items()):
+        for f in r.record.get("files", []):
+            src = vaultmod.blob(r, f["name"])
+            if not src.exists():
+                problems.append(f"missing from vault: {src.name} (for {pn}.V{rev})")
+                continue
+            dst = out / f["name"]          # the ORIGINAL name -- de-versioned
+            if dst.name in seen:
+                continue                   # shared source, proven identical above
+            _unfreeze(dst)
+            shutil.copy2(src, dst)
+            seen.add(dst.name)
+            placed.append(dst)
+
+    if older:
+        sdir = out / SUPERSEDED
+        sdir.mkdir(exist_ok=True)
+        for (pn, rev), r in sorted(older.items()):
+            for f in r.record.get("files", []):
+                src = vaultmod.blob(r, f["name"])
+                if not src.exists():
+                    continue
+                dst = sdir / f"{pn}.V{rev}{Path(f['name']).suffix}"
+                _unfreeze(dst)
+                shutil.copy2(src, dst)
+                placed.append(dst)
+
+    manifest = {
+        "snapshot_at": name,
+        "patches_applied": known[:known.index(name) + 1],
+        "materialized": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "parts": sorted(f"{pn}.V{rev}" for pn, rev in snap),
+        "superseded": sorted(f"{pn}.V{rev}" for pn, rev in older),
+        "problems": problems,
+    }
+    _unfreeze(out / "MANIFEST.yaml")
+    store.write_index(out / "MANIFEST.yaml", manifest)
+
+    # Read-only last, once everything is in place. What comes out of a
+    # write-once vault is a historical record; saving over one produces a file
+    # belonging to no revision. The manifest stays writable so re-materializing
+    # into the same directory does not fail on this tool's own bookkeeping.
+    for q in placed:
+        _freeze(q)
+
+    if problems:
+        print(f"  {len(problems)} problem(s):")
+        for prob in problems[:10]:
+            print(f"    {prob}")
+    print()
+    print(f"wrote {len(placed)} files to {out} (read-only)")
+    print("  filenames are the ORIGINALS, so SolidWorks can open them")
+    return 1 if problems else 0

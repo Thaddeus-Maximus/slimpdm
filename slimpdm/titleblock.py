@@ -98,7 +98,7 @@ class Stamp(NamedTuple):
             ("CHECKED DATE", ""),
             # Drawn and released take the same values: the release IS the
             # drawing event for this tree, and the older drawings have no
-            # separate draughtsman to credit. Both name sets are written
+            # separate draftsman to credit. Both name sets are written
             # because both are in use -- the current sheet format feeds its
             # DRAWN row from RELEASED BY, older ones read DRAWN BY.
             ("RELEASED BY", self.by),

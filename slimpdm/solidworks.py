@@ -1,7 +1,7 @@
 """
 SolidWorks COM plumbing.
 
-Ports the export behaviour proven in `hardware/inventree/sw-macro/InvenTree.bas`.
+Ports the export behavior proven in `hardware/inventree/sw-macro/InvenTree.bas`.
 That VBA encodes several non-obvious traps found the hard way; each is called
 out at the point it matters. Do not "simplify" them away without re-testing
 against a real assembly.
@@ -197,7 +197,7 @@ class SolidWorks:
         large assembly drawings, where warnings appear to sink the return
         value. The file either exists with content or it doesn't; that is the
         only signal worth acting on. This survives the move to comtypes: it is
-        SolidWorks behaviour, not a marshalling artefact.
+        SolidWorks behavior, not a marshalling artifact.
         """
         produced = out.exists() and out.stat().st_size > 0
         if produced and not reported_ok:
@@ -511,7 +511,7 @@ class SolidWorks:
           - Output is 6600x5100 -- SolidWorks is using PRINT capture, 22x17in
             at 300dpi, and it does not follow the viewport. That is bigger than
             anyone needs, but the files land around 60 kB because the image is
-            mostly flat colour, and the governing preferences live in a
+            mostly flat color, and the governing preferences live in a
             constants typelib that is not generated here. Not worth guessing
             integer preference IDs to fix; revisit if the size ever matters.
 
