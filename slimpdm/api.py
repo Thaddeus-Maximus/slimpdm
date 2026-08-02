@@ -141,7 +141,6 @@ def compare(directory: str) -> int:
 def merge(
     directory: str,
     dry_run: bool = False,
-    redline: bool = False,
     note: str = "",
     patch_name: str = "",
     select: str = "",
@@ -151,7 +150,6 @@ def merge(
     return mergemod.run(
         directory,
         dry_run=dry_run,
-        redline=redline,
         note=note,
         patch_name=patch_name,
         select=select,
@@ -162,6 +160,77 @@ def fetch(target: str, into: str, open_sw: bool = False) -> int:
     from . import fetch as fetchmod
 
     return fetchmod.run(target, into, open_sw=open_sw)
+
+
+def fetch_patch(name: str, into: str = "") -> int:
+    """Everything ONE patch froze, into a directory. Defaults to tmp/<name>."""
+    from . import fetch as fetchmod
+
+    return fetchmod.run_patch(name, into)
+
+
+def kicad(project: str, out: str = "", name: str = "") -> int:
+    """Zip a KiCAD project into a staging directory as a part."""
+    from . import kicad as kicadmod
+
+    return kicadmod.run(project, out, name)
+
+
+def vault_lookup():
+    """
+    `(pn, rev) -> record` over the resolved vault, falling back to the latest.
+
+    One place, because every roll-up needs it and each one writing its own
+    would mean each one deciding differently what an unpinned reference means.
+    """
+    from . import vault as vaultmod
+
+    byname: dict = {}
+    for (pn, rev), r in vaultmod.resolve().items():
+        byname[(pn, str(rev))] = r.record
+        cur = byname.get((pn, None))
+        if cur is None or (rev or 0) >= (_int(cur.get("rev")) or 0):
+            byname[(pn, None)] = r.record
+
+    def lookup(pn, rev):
+        return byname.get((pn, str(rev))) or byname.get((pn, None))
+
+    return lookup
+
+
+def _int(v):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def weigh(pn: str, rev=None):
+    """A rolled-up weight tree for one part number, out of the vault."""
+    from . import rollup as rollupmod
+
+    lookup = vault_lookup()
+    rec = lookup(pn, rev)
+    if rec is None:
+        raise Refused(f"{pn}: not in the vault")
+    return rollupmod.rollup(pn, rev if rev is not None else rec.get("rev"), lookup)
+
+
+def price(pn: str, rev=None, qty: float = 1.0):
+    """(node, lines, total, unpriced, offers, problems) for a build of `qty`."""
+    from . import vendors as vendorsmod
+
+    node = weigh(pn, rev)
+    offers, problems = vendorsmod.load()
+    lines, total, unpriced = vendorsmod.cost(node, qty, offers)
+    return node, lines, total, unpriced, offers, problems
+
+
+def patches() -> list:
+    """Patch names, newest last -- what the front ends offer to fetch."""
+    from . import vault as vaultmod
+
+    return [p.name for p in vaultmod.patch_dirs(paths.vault_dir())]
 
 
 def site(directory: str, out: Optional[str] = None, thumb: int = 400,

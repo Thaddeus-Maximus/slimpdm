@@ -4,10 +4,18 @@
 Runs `compare` first and refuses on any blocking problem, so the only way into
 the vault is through a diff somebody could have read.
 
-**Write-once.** A revision that exists is never rewritten; re-merging an
-identical export is a no-op. `--redline` is the deliberate exception, and it
-records who did it and why, because it breaks the guarantee every other part
-of the system leans on.
+**Write-once at the FILE level, not the revision level.** No patch is ever
+edited, and re-merging an identical export is a no-op. Re-staging a revision
+whose content moved does not rewrite anything either: the new bytes land in a
+new patch, the old ones stay in the patch that introduced them, and `resolve`
+prefers the later patch. That is the whole reason the vault is a stack of
+patches rather than a directory of current files.
+
+So replacing a frozen revision needs no flag. It used to need `--redline`,
+which waived every blocking problem at once -- including "no derivatives",
+which freezes an incomplete revision into a vault that can never complete it.
+The fact is still recorded (`redline` in the revision index, `redline: true` in
+PATCH.yaml). Saying so beforehand is the front end's job; refusing is nobody's.
 """
 
 from __future__ import annotations
@@ -50,7 +58,6 @@ def _read_selection(path: str) -> set:
 def run(
     directory: str,
     dry_run: bool = False,
-    redline: bool = False,
     note: str = "",
     patch_name: str = "",
     select: str = "",
@@ -66,17 +73,11 @@ def run(
     rc = compare.run(str(d))
     if rc == 2:
         return 2
-    if rc and not redline:
-        print("\nrefusing to merge. fix the blocking problems above, or pass")
-        print("--redline to overwrite a frozen revision on purpose.")
-        if select:
-            print("\nA selection may include a redline -- the page lets you tick one --")
-            print('but replacing a frozen revision stays an act the command makes you')
-            print('state: add --redline --note "why".')
-        return 1
-    if rc and redline and not note:
-        print("\n--redline requires --note explaining why a frozen revision is")
-        print("being overwritten. It is recorded in the revision index.")
+    if rc:
+        # Only genuinely bad data blocks now, and no flag waives it -- a REV
+        # the drawing contradicts does not become right because somebody typed
+        # a reason. compare has already printed the remedy for each kind.
+        print("\nrefusing to merge. fix the blocking problems above.")
         return 1
 
     # A selection saved from the site's Merge view: only these (pn, rev) are
@@ -102,7 +103,7 @@ def run(
         if outcome == compare.UNCHANGED:
             skipped += 1
             continue
-        if outcome in compare.BLOCKING and not redline:
+        if outcome in compare.BLOCKING:
             continue
 
         pn, rev = rec["pn"], int(rec["rev"])
@@ -112,11 +113,12 @@ def run(
         frozen = dict(rec)
         frozen["frozen_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         was = vaultmod.find(pn, rev)
-        if outcome in compare.BLOCKING and redline:
+        if outcome in compare.REPLACES_FROZEN:
             # The revision this replaces is NOT deleted -- it stays in the patch
             # that introduced it, and `resolve` simply prefers the later one.
             # That is the point of the patch layout: a redline used to be
             # recoverable only from git, which this system does not depend on.
+            # Recorded, not refused: the page that offered the tick box said so.
             frozen["redline"] = {
                 "at": frozen["frozen_at"],
                 "note": note,

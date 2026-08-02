@@ -248,3 +248,70 @@ def _verify(out: Path, closure: dict, pn: str, rev: int, problems: list) -> int:
             except Exception:
                 pass
     return 1 if problems else 0
+
+
+# -- a whole patch ---------------------------------------------------------
+
+def patch_dest(name: str) -> Path:
+    """Where a patch fetch lands by default: `tmp/<patch name>`."""
+    return paths.repo_root() / "tmp" / name
+
+
+def run_patch(name: str, into: str = "") -> int:
+    """
+    Copy out everything ONE patch froze.
+
+    Deliberately not `fetch`. `fetch` answers "give me this assembly and
+    everything it pins", walking revisions across the whole vault; this answers
+    "what did that merge actually put in", which is a different question and
+    usually the one you have when reading the patches page.
+
+    Blobs keep their VAULT names (`SC-0250.V6.SLDPRT`), not the original
+    filenames `fetch` restores. A patch is a record of an act, not a working
+    set: the revisions in it may not even form a complete assembly, and two
+    part numbers backed by one source file would collide on the original name
+    with nothing to arbitrate. `<pn>.V<rev>` is unambiguous by construction.
+    """
+    vault = paths.vault_dir()
+    match = [p for p in vaultmod.patch_dirs(vault) if p.name == name]
+    if not match:
+        print(f"no such patch: {name}")
+        known = [p.name for p in vaultmod.patch_dirs(vault)]
+        if known:
+            print("  the vault holds: " + ", ".join(known[-5:]))
+        return 2
+    patch = match[0]
+
+    out = Path(into) if into else patch_dest(name)
+    if not out.is_absolute():
+        out = paths.repo_root() / out
+    out.mkdir(parents=True, exist_ok=True)
+
+    meta = vaultmod.patch_meta(patch)
+    revs = meta.get("revisions") or []
+    written, placed = 0, []
+    for src in sorted(patch.iterdir()):
+        if not src.is_file():
+            continue
+        dst = out / src.name
+        _unfreeze(dst)
+        shutil.copy2(src, dst)
+        placed.append(dst)
+        written += 1
+
+    # Same rule as `fetch`: what comes out of a write-once vault is a
+    # historical record, and saving over one produces a file belonging to no
+    # revision. PATCH.yaml is the patch's own bookkeeping and is left writable
+    # so a re-fetch into the same directory does not fail on it.
+    for p in placed:
+        if p.name.lower().startswith(vaultmod.PATCH_FILE.lower()):
+            continue
+        _freeze(p)
+
+    print(f"{patch.name}: {len(revs)} revision(s), {written} files")
+    if meta.get("note"):
+        print(f"  note: {meta['note']}")
+    if meta.get("redline"):
+        print("  this patch REPLACED bytes frozen by an earlier one")
+    print(f"\nwrote {written} files to {out} (read-only)")
+    return 0

@@ -188,6 +188,29 @@ def _with_nav(data: bytes, name: str, target: Path, out: Path) -> bytes:
     # the nav: freezing into a write-once vault should cost a review, not a
     # click from a list. The page leaves a marker; only the server fills it,
     # so a copy opened from disk carries no dead action.
+    if 'class="cost-slot"' in text:
+        text = re.sub(
+            r'<span class="cost-slot" data-pn="([^"]+)"></span>',
+            lambda m: (f'<div class="bar"><a class="runmerge" href="/cost/{m.group(1)}">'
+                       "cost this at any quantity&hellip;</a>"
+                       '<span class="note">price breaks and minimums make the answer '
+                       "for ten more than ten times the answer for one</span></div>"),
+            text,
+        )
+
+    # Every patch on the patches page gets a fetch action, same contract.
+    if 'class="fetch-slot"' in text:
+        text = re.sub(
+            r'<span class="fetch-slot" data-patch="([^"]+)"></span>',
+            lambda m: (
+                f'<div class="bar"><a class="runmerge" href="/fetchpatch/{m.group(1)}">'
+                "fetch this patch&hellip;</a>"
+                '<span class="note">writes every file this patch froze into '
+                f"<code>tmp/{m.group(1)}</code></span></div>"
+            ),
+            text,
+        )
+
     if name != "vault" and MERGE_SLOT in text:
         text = text.replace(
             MERGE_SLOT,
@@ -257,7 +280,7 @@ def page_index() -> bytes:
     waiting = jobs.RUNNER.waiting()
     banner = ""
     if running:
-        banner = (f'<p class="note">running: <a href="/jobs/{running.id}">'
+        banner = (f'<p class="running">running: <a href="/jobs/{running.id}">'
                   f"{_esc(running.label)}</a>"
                   + (f" &middot; {waiting} queued" if waiting else "") + "</p>")
 
@@ -355,6 +378,12 @@ def _cad_dirs() -> list:
     return out
 
 
+def _patch_dest(name: str) -> Path:
+    from . import fetch as fetchmod
+
+    return fetchmod.patch_dest(name)
+
+
 def _today_iso() -> str:
     """What an `<input type=date>` wants. titleblock normalizes it back."""
     from datetime import date
@@ -440,34 +469,182 @@ async function save(run){
 """)
 
 
+def _replacing(d: Path) -> list:
+    """
+    Part numbers in this build whose merge would replace bytes already frozen.
+
+    Nothing refuses over these any more -- the patch layout keeps what they
+    replace -- so this exists purely to say so before the button is pressed.
+    Computed from the same `classify` the merge itself runs, not from a
+    separate rule that could drift away from it.
+    """
+    from . import compare
+
+    out = []
+    try:
+        for _p, rec in compare.load(d):
+            if "_error" in rec:
+                continue
+            outcome, _ = compare.classify(d, rec)
+            if outcome in compare.REPLACES_FROZEN:
+                out.append(f"{rec.get('pn')}.V{rec.get('rev')}")
+    except Exception:
+        # A build too broken to classify is a build `merge` will refuse
+        # anyway; do not fail the page over it.
+        return []
+    return sorted(out)
+
+
+def page_cost(pn: str, qty: float) -> bytes:
+    """
+    What a build of `qty` costs. Interactive because quantity is the question:
+    price breaks and minimums mean the answer for ten is not ten times the
+    answer for one, and a static page can only ever show one quantity.
+    """
+    from . import rollup as rollupmod, vendors as vendorsmod
+
+    try:
+        node, lines, grand, unpriced, offers, problems = api.price(pn, None, qty)
+    except api.Refused as exc:
+        return None
+    cur = vendorsmod.currency_of(offers)
+    priced = [ln for ln in lines if ln.total is not None]
+
+    def money(v):
+        return "&mdash;" if v is None else (f"{v:,.2f} {cur}" if cur else f"{v:,.2f}")
+
+    rows = "".join(
+        f'<tr><td class="pn">{_esc(ln.pn)}</td><td class="num">{ln.qty:g}</td>'
+        f'<td class="num">{"" if ln.bought is None else format(ln.bought, "g")}</td>'
+        f'<td class="num">{"" if ln.each is None else format(ln.each, ".4f")}</td>'
+        f'<td class="num">{money(ln.total)}</td>'
+        f"<td>{_esc(ln.offer.vendor) if ln.offer else ''}</td>"
+        f"<td>{_esc(ln.offer.sku) if ln.offer else ''}</td></tr>"
+        for ln in lines
+    )
+    probs = "".join(f'<p class="warn">vendors: {_esc(x)}</p>' for x in problems)
+    gap = ""
+    if unpriced:
+        gap = (f'<p class="warn"><b>{len(unpriced)} of {len(lines)} parts have no '
+               f"vendor entry.</b> The total below is what the priced ones cost and "
+               f"nothing more &mdash; it is a lower bound, not an estimate.</p>"
+               f'<p class="note">{_esc(", ".join(unpriced[:30]))}'
+               + (f" +{len(unpriced) - 30} more" if len(unpriced) > 30 else "") + "</p>")
+    weight = rollupmod.total(node)
+
+    return _page(f"cost {pn}", f"""<h1>{_esc(pn)} &times; {qty:g}</h1>
+<div class="bar">
+  <label>build quantity <input id="q" type="number" min="1" step="1" value="{qty:g}"></label>
+  <button class="go" onclick="go()">recost</button>
+  <span class="note">price breaks and minimum order quantities mean this does
+  not scale linearly</span>
+</div>
+{probs}{gap}
+<ul class="stats">
+  <li><b>{money(grand)}</b><span>priced parts</span></li>
+  <li><b>{len(priced)}/{len(lines)}</b><span>parts priced</span></li>
+  <li><b>{"&mdash;" if weight is None else format(weight * qty, ".1f")}</b><span>lb total</span></li>
+</ul>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>part</th><th>need</th><th>buy</th><th>each</th><th>cost</th>
+<th>vendor</th><th>sku</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p class="note">Only leaf parts are priced &mdash; a subassembly is made, not
+bought, and pricing it as well as its contents would double every figure. Vendor
+files live in <code>vendors/</code> and are read fresh on every request; they are
+not in the vault, because a price is not a revision.</p>""",
+        crumbs=[("/", paths.label()), ("/browse/vault/", "vault"), (None, f"cost {pn}")],
+        script="""
+function go(){
+  const q = document.getElementById('q').value || '1';
+  location.href = '/cost/' + %s + '?qty=' + encodeURIComponent(q);
+}
+document.getElementById('q').addEventListener('keydown', e => {
+  if(e.key === 'Enter'){ e.preventDefault(); go(); }
+});
+""" % json.dumps(pn))
+
+
+def page_fetch_patch(name: str) -> bytes:
+    """Confirm where a patch's files go before writing several hundred of them."""
+    from . import fetch as fetchmod, vault as vaultmod
+
+    if name not in api.patches():
+        return None
+    patch = paths.vault_dir() / name
+    meta = vaultmod.patch_meta(patch)
+    revs = meta.get("revisions") or []
+    nfiles = sum(1 for f in patch.iterdir() if f.is_file())
+    default = fetchmod.patch_dest(name)
+    try:
+        shown = default.relative_to(paths.repo_root()).as_posix()
+    except ValueError:
+        shown = default.as_posix()
+
+    return _page(f"fetch {name}", f"""<h1>fetch {_esc(name)}</h1>
+<p class="note">{_esc(meta.get("created") or "")} &middot; {len(revs)} revision(s)
+&middot; {nfiles} files{" &middot; " + _esc(meta.get("note")) if meta.get("note") else ""}</p>
+<div class="bar">
+  <label>into <input id="into" size="42" value="{_esc(shown)}"></label>
+  <button class="go" onclick="go()">fetch</button>
+</div>
+<p class="note">Blobs keep their vault names (<code>PN.V6.SLDPRT</code>), not the
+original filenames. A patch is a record of one merge, not a working set &mdash;
+the revisions in it need not form a complete assembly. For an assembly and
+everything it pins, fetch the assembly instead. Files are written read-only.</p>""",
+        crumbs=[("/", paths.label()), ("/browse/vault/patches.html", "patches"),
+                (None, name)],
+        script="""
+function go(){
+  act('/api/fetch-patch',
+      {name: %s, into: document.getElementById('into').value.trim()},
+      'Write this patch out?');
+}
+""" % json.dumps(name))
+
+
 def page_merge(name: str) -> bytes:
     d = paths.build_dir() / name
     if not _inside(paths.build_dir(), d) or not d.is_dir():
         return None
+
+    over = _replacing(d)
+    warn = ""
+    if over:
+        shown = ", ".join(over[:8]) + (f" and {len(over) - 8} more" if len(over) > 8 else "")
+        warn = (f'<p class="warn"><b>{len(over)} revision(s) would replace bytes '
+                f"already frozen:</b> {_esc(shown)}."
+                "<br>Their content moved without a REV bump. SolidWorks rewrites a "
+                "document completely on every save, so this is more often a re-save "
+                "than a design change. What they replace is kept in the patch that "
+                "introduced it, and stays fetchable.</p>")
+
     return _page(f"merge {name}", f"""<h1>merge {_esc(name)}</h1>
 <p class="note">The review is on the build's own page &mdash;
-<a href="/browse/{_esc(name)}/">open it</a> and read the <b>Merge</b> tab first.
-This freezes into the vault, which is write-once.</p>
+<a href="/browse/{_esc(name)}/">open it</a> and read the <b>Merge</b> tab first.</p>
+{warn}
 <div class="bar">
   <label>patch name <input id="pname" value="{_esc(name)}"></label>
   <label>note <input id="pnote" size="40" placeholder="what this patch is for"></label>
 </div>
 <div class="bar">
-  <button onclick="go(false)">merge</button>
-  <button class="danger" onclick="go(true)">merge as redline</button>
-</div>
-<p class="note">A redline replaces an already-frozen revision. The one it
-replaces is kept in the patch that introduced it.</p>""",
+  <button class="{'danger' if over else 'go'}" onclick="go()">merge</button>
+  <span class="note">a note is worth writing &mdash; it is what the patch list
+  shows{' , and these replacements are what it explains' if over else ''}</span>
+</div>""",
         crumbs=[("/", paths.label()), (f"/browse/{name}/", name), (None, "merge")],
         script="""
-function go(redline){
+const OVER = %s;
+function go(){
+  const NL = String.fromCharCode(10);
   const note = document.getElementById('pnote').value.trim();
-  if(redline && !note){ alert('a redline needs a note saying why'); return; }
   act('/api/merge', {dir: %s, name: document.getElementById('pname').value,
-                     note: note, redline: redline},
-      (redline ? 'REDLINE merge' : 'Merge') + ' into the vault? This is write-once.');
+                     note: note},
+      'Merge into the vault?' + NL + NL
+      + (OVER ? OVER + ' revision(s) will REPLACE bytes already frozen.' + NL
+                + 'What they replace stays in the patch that introduced it.'
+              : 'Every revision in this build is new to the vault.'));
 }
-""" % json.dumps(name))
+""" % (len(over), json.dumps(name)))
 
 
 def page_jobs() -> bytes:
@@ -583,6 +760,17 @@ class Handler(BaseHTTPRequestHandler):
         if route.startswith("/spec/"):
             page = page_spec(route[len("/spec/"):])
             return self._send(page) if page else self._404("no such build spec")
+        if route.startswith("/cost/"):
+            q = urllib.parse.parse_qs(p.query).get("qty", ["1"])[0]
+            try:
+                qty = max(1.0, float(q))
+            except ValueError:
+                qty = 1.0
+            page = page_cost(route[len("/cost/"):].strip("/"), qty)
+            return self._send(page) if page else self._404("not in the vault")
+        if route.startswith("/fetchpatch/"):
+            page = page_fetch_patch(route[len("/fetchpatch/"):].strip("/"))
+            return self._send(page) if page else self._404("no such patch")
         if route.startswith("/merge/"):
             page = page_merge(route[len("/merge/"):].strip("/"))
             return self._send(page) if page else self._404("no such build")
@@ -663,6 +851,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._merge(body)
         if route == "/api/fetch":
             return self._fetch(body)
+        if route == "/api/fetch-patch":
+            return self._fetch_patch(body)
         return self._json({"error": "no such action"}, 404)
 
     def _new_spec(self, body: dict):
@@ -785,16 +975,26 @@ class Handler(BaseHTTPRequestHandler):
         d = paths.build_dir() / name
         if not _inside(paths.build_dir(), d) or not d.is_dir():
             return self._json({"error": "no such build"}, 400)
-        redline = bool(body.get("redline"))
         note = (body.get("note") or "").strip()
-        if redline and not note:
-            return self._json({"error": "a redline needs a note"}, 400)
+        over = len(_replacing(d))
         job = jobs.RUNNER.submit(
-            "merge", f"merge {name}" + (" (redline)" if redline else ""),
-            lambda: api.merge(str(d), redline=redline, note=note,
+            "merge", f"merge {name}" + (f" ({over} replaced)" if over else ""),
+            lambda: api.merge(str(d), note=note,
                               patch_name=body.get("name") or name,
                               select=body.get("select") or ""),
-            {"dir": name, "redline": redline, "note": note},
+            {"dir": name, "note": note, "replacing": over},
+        )
+        return self._json({"job": job.id})
+
+    def _fetch_patch(self, body: dict):
+        name = (body.get("name") or "").strip()
+        if name not in api.patches():
+            return self._json({"error": f"no such patch: {name}"}, 400)
+        into = (body.get("into") or "").strip()
+        job = jobs.RUNNER.submit(
+            "fetch-patch", f"fetch patch {name}",
+            lambda: api.fetch_patch(name, into),
+            {"name": name, "into": into or str(_patch_dest(name))},
         )
         return self._json({"job": job.id})
 

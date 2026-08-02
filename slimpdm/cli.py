@@ -1,25 +1,59 @@
 """
-slimpdm command line entry point.
+slimpdm command line entry point. Argument parsing and dispatch, nothing else --
+every command is one call into `api`, which is the same thing the web front end
+calls. See docs/DESIGN.md.
 
-V3 (part-number-keyed index + vault, seeded from InvenTree) was removed --
-see docs/DESIGN.md. What survives is the SolidWorks COM layer and the
-tooling built on it, now carrying the V4 cycle: export / compare / merge /
-fetch. Only `export`, `derive`, `props` and `sw-probe` need a SolidWorks seat;
-`compare` and `merge` are pure file operations, and `fetch` needs one only for
-`--open`, which is where it verifies the set it just materialized.
+Only `compile`, `props` and `sw-probe` need a SolidWorks seat; `compare`,
+`merge`, `fetch`, `site` and `server` are pure file operations, and `fetch`
+needs one only for `--open`, where it verifies the set it just materialized.
 """
 
 import argparse
 import sys
 
+DESCRIPTION = """File-based PDM. The directory you run this from IS the project: its cad/,
+build/ and vault/ are what every command reads and writes.
+
+  cd /d/sc/hardware && slimpdm server
+
+`server` is the way in. It runs every command below from a browser, with the
+diff on screen before you merge, a job log while a compile runs, and the vault
+browsable by part and by patch. The command line does exactly the same things
+through exactly the same code, and is the right tool for a script, for a
+resume-after-a-crash, and for the flags a form has no room for.
+"""
+
+EPILOG = """the usual cycle:
+  slimpdm compile cad/V6.build.yaml      CAD -> a staging directory in build/
+  slimpdm compare build/V6               the review gate: what would change
+  slimpdm merge   build/V6 --note "why"  freeze it into the vault as a patch
+  slimpdm fetch   SC-A013 build/view     an assembly and everything it pins
+
+reading, no SolidWorks needed:
+  slimpdm site vault                     browsable pages for the whole vault
+  slimpdm fetch-patch <patch>            everything one merge froze
+
+`slimpdm <command> --help` for the flags of any one of them.
+"""
+
+
+def args_top(args) -> int:
+    """`--top` where the subcommand has one; a sane default where it does not."""
+    return getattr(args, "top", 20)
+
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="slimpdm", description="SC file-based PDM")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap = argparse.ArgumentParser(
+        prog="slimpdm",
+        description=DESCRIPTION,
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="<command>")
 
     ex = sub.add_parser(
         "compile",
-        help="build a staging directory from CAD: index, BOM, STEP/PDF/DXF/PNG",
+        help="CAD -> a staging directory: index, BOM, STEP/PDF/DXF/PNG. The only command that needs SolidWorks",
     )
     ex.add_argument(
         "target",
@@ -90,14 +124,12 @@ def main(argv=None) -> int:
         help="skip generating index.html for the staging directory",
     )
 
-    cp = sub.add_parser("compare", help="diff a staged export against the vault")
+    cp = sub.add_parser("compare", help="the review gate: what a merge would change, and what is wrong")
     cp.add_argument("dir", nargs="?", default="build/export")
 
-    mg = sub.add_parser("merge", help="apply a staged export to the vault")
+    mg = sub.add_parser("merge", help="freeze a staging directory into the vault as a patch")
     mg.add_argument("dir", nargs="?", default="build/export")
     mg.add_argument("--dry-run", action="store_true")
-    mg.add_argument("--redline", action="store_true",
-                    help="overwrite an already-frozen revision (requires --note)")
     mg.add_argument("--note", default="", help="what this patch is for; recorded in PATCH.yaml")
     mg.add_argument("--select", default="",
                     help="a selection file saved from the site's Merge view; "
@@ -105,14 +137,22 @@ def main(argv=None) -> int:
     mg.add_argument("--name", dest="patch_name", default="",
                     help="patch name (default: the staging directory's name)")
 
-    ft = sub.add_parser("fetch", help="materialize a frozen revision")
+    ft = sub.add_parser("fetch", help="materialize a revision and everything it pins, read-only")
     ft.add_argument("target", help="e.g. SC-A019.V5, or SC-A019 for latest")
     ft.add_argument("into", nargs="?", default="build/fetch", help="output directory")
     ft.add_argument("--open", dest="open_sw", action="store_true",
                     help="open in SolidWorks and verify every reference resolves inside")
 
+    fp = sub.add_parser(
+        "fetch-patch",
+        help="copy out everything ONE patch froze (default: tmp/<patch>)",
+    )
+    fp.add_argument("name", help="patch directory name, e.g. 2026AUG01-1040-v5-seed")
+    fp.add_argument("into", nargs="?", default="",
+                    help="output directory (default: tmp/<patch name>)")
+
     st = sub.add_parser(
-        "site", help="write a browsable index.html for a compiled release"
+        "site", help="write browsable pages for a staging directory or the vault"
     )
     st.add_argument("dir", nargs="?", default="build/export",
                     help="staging directory, or the vault")
@@ -123,8 +163,30 @@ def main(argv=None) -> int:
     st.add_argument("--open", dest="open_browser", action="store_true",
                     help="open the page when it is written")
 
+    kc = sub.add_parser(
+        "kicad", help="zip a KiCAD project into a staging directory as a part"
+    )
+    kc.add_argument("project", help="the project directory, or its .kicad_pro")
+    kc.add_argument("-o", "--out", default="",
+                    help="staging directory (default: build/<pn>); point it at an "
+                         "existing one to release a board alongside an assembly")
+
+    wt = sub.add_parser(
+        "weight", help="roll a nested BOM up into a weight, and say where it comes from"
+    )
+    wt.add_argument("pn", help="part number, e.g. SC-A013")
+    wt.add_argument("--rev", type=int, default=None, help="default: the latest in the vault")
+    wt.add_argument("-n", "--top", type=int, default=15, help="how many contributors to list")
+
+    ct = sub.add_parser(
+        "cost", help="what an assembly costs to buy, from vendors/"
+    )
+    ct.add_argument("pn", help="part number, e.g. SC-A013")
+    ct.add_argument("--rev", type=int, default=None, help="default: the latest in the vault")
+    ct.add_argument("--qty", type=float, default=1.0, help="how many to build (default 1)")
+
     sv = sub.add_parser(
-        "server", help="browse and drive the same operations from a browser"
+        "server", help="RECOMMENDED. Everything above, from a browser on 127.0.0.1"
     )
     sv.add_argument("--port", type=int, default=8713)
     sv.add_argument("--host", default="127.0.0.1",
@@ -211,7 +273,7 @@ def main(argv=None) -> int:
     if args.cmd == "merge":
         from . import api
 
-        return api.merge(args.dir, dry_run=args.dry_run, redline=args.redline,
+        return api.merge(args.dir, dry_run=args.dry_run,
                          note=args.note, patch_name=args.patch_name,
                          select=args.select)
 
@@ -219,6 +281,74 @@ def main(argv=None) -> int:
         from . import api
 
         return api.fetch(args.target, args.into, open_sw=args.open_sw)
+
+    if args.cmd == "kicad":
+        from . import api
+
+        return api.kicad(args.project, args.out)
+
+    if args.cmd == "weight":
+        from . import api, rollup
+
+        node = api.weigh(args.pn, args.rev)
+        own, rolled = node.own, node.rolled
+        print(f"{args.pn}.V{node.rev}")
+        print(f"  own (SolidWorks) : {'--' if own is None else format(own, '.3f') + ' lb'}")
+        print(f"  BOM rolls up to  : {'--' if rolled is None else format(rolled, '.3f') + ' lb'}")
+        d = rollup.discrepancy(node)
+        if d is not None:
+            print(f"  difference       : {d:+.3f} lb"
+                  + ("   <- the assembly weighs more than its BOM accounts for"
+                     if d > 0.05 else ""))
+        if node.unknown:
+            print(f"  UNWEIGHED        : {node.unknown:g} line item(s) carry no weight")
+        rows = rollup.direct(node)
+        if rows:
+            print()
+            print("  its own BOM lines, heaviest first:")
+            for cpn, crev, q, v, is_asm, miss in rows:
+                mark = " (assembly)" if is_asm else (" (MISSING)" if miss else "")
+                print(f"    {cpn:<18} x{q:<7g} "
+                      f"{'--' if v is None else format(v, '8.3f') + ' lb'}{mark}")
+        top = rollup.contributors(node, args.top)
+        if top:
+            print()
+            print("  heaviest PARTS anywhere below it:")
+            for cpn, q, v in top:
+                print(f"    {cpn:<18} x{q:<7g} {v:8.3f} lb")
+        return 0
+
+    if args.cmd == "cost":
+        from . import api, vendors
+
+        node, lines, total, unpriced, offers, problems = api.price(
+            args.pn, args.rev, args.qty)
+        for prob in problems:
+            print(f"  vendors: {prob}")
+        cur = vendors.currency_of(offers)
+        tag = f" {cur}" if cur else ""
+        print(f"{args.pn}.V{node.rev}  x{args.qty:g}")
+        priced = [ln for ln in lines if ln.total is not None]
+        print(f"  {len(priced)} of {len(lines)} distinct parts priced"
+              f"  ->  {total:,.2f}{tag}")
+        if unpriced:
+            # Said before the total is read, not after: a total over a
+            # partially-priced BOM is a lower bound wearing a total's clothes.
+            print(f"  NOT PRICED ({len(unpriced)}): " + ", ".join(unpriced[:12])
+                  + (f" +{len(unpriced) - 12} more" if len(unpriced) > 12 else ""))
+        if priced:
+            print()
+            print("  most expensive first:")
+            for ln in priced[:args_top(args)]:
+                buy = f"buy {ln.bought:g}" if ln.bought != ln.qty else ""
+                print(f"    {ln.pn:<18} need {ln.qty:<7g} {buy:<10}"
+                      f"{ln.total:9,.2f}  {ln.offer.vendor}")
+        return 0
+
+    if args.cmd == "fetch-patch":
+        from . import api
+
+        return api.fetch_patch(args.name, args.into)
 
     if args.cmd == "site":
         from . import api

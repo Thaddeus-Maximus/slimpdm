@@ -23,10 +23,32 @@ BAD_REV = "REV is not a positive integer"
 REV_SPLIT = "REV disagrees with the document-level property"
 BEHIND = "vault already has a higher revision"
 NO_FILES = "no files listed"
-NO_DERIVATIVES = "no derivatives -- run `slimpdm derive` first"
+NO_DERIVATIVES = "no derivatives -- run `slimpdm compile` first"
 NEW = "new revision"
 UNCHANGED = "already in the vault, identical"
-BLOCKING = {NEEDS_BUMP, BAD_REV, REV_SPLIT, NO_FILES, NO_DERIVATIVES}
+
+# NEEDS_BUMP is deliberately NOT here.
+#
+# It used to be, and `--redline` was the flag that waived it. That flag waived
+# the whole set, so a note explaining a redline also bought you a revision
+# frozen without its derivatives -- into a vault that is write-once, where it
+# can never gain them. The waiver was one bit for five different problems.
+#
+# Re-staging a part whose content moved without a REV bump is now an ordinary
+# merge: the patch layout keeps the revision it replaces in the patch that
+# introduced it, so nothing is lost and `resolve` simply prefers the later one.
+# Being told about it is a job for the page you tick the box on, not for a gate
+# that stops the merge.
+#
+# What is left blocking is data that is WRONG, not data that is newer: a REV
+# that is not a number, a REV the drawing contradicts, a record with no files,
+# and a revision with no derivatives. None of those become acceptable because
+# somebody typed a reason.
+BLOCKING = {BAD_REV, REV_SPLIT, NO_FILES, NO_DERIVATIVES}
+
+# Merging one of these replaces bytes already frozen. Nothing refuses -- the
+# front end says so before you tick it, and the patch records it.
+REPLACES_FROZEN = {NEEDS_BUMP}
 
 # Bookkeeping the tools write INTO the staging directory. Everything else
 # matching *.json is a part record. Kept in one place because `derive` reads
@@ -134,7 +156,12 @@ def classify(directory: Path, rec: dict) -> tuple:
         #
         # Only NEW revisions are held to it. A revision already in the vault is
         # already frozen, and re-staging it is not the moment to relitigate.
-        if not any(f.get("role") in derived_roles() for f in files):
+        # A KiCAD part IS its zip -- there is no STEP or drawing PDF that
+        # could be missing, so the gate that exists to stop an incomplete
+        # SolidWorks revision being frozen does not apply to it.
+        if rec.get("kind") != "kicad" and not any(
+            f.get("role") in derived_roles() for f in files
+        ):
             return NO_DERIVATIVES, f"V{rev} has only {', '.join(sorted({f.get('role','?') for f in files}))}"
         return NEW, f"V{rev}" + (f" (vault has V{max(existing)})" if existing else "")
 
@@ -229,7 +256,8 @@ def run(directory: str, quiet: bool = False) -> int:
             rows = buckets.get(outcome)
             if not rows:
                 continue
-            mark = "!!" if outcome in BLOCKING else "  "
+            mark = "!!" if outcome in BLOCKING else (
+                "~~" if outcome in REPLACES_FROZEN else "  ")
             print(f"\n{mark} {outcome} ({len(rows)}):")
             for pn, detail in sorted(rows)[:25]:
                 print(f"     {pn:<18} {detail}")
@@ -250,22 +278,26 @@ def run(directory: str, quiet: bool = False) -> int:
             print("   But nothing in the vault reaches the new revision until the")
             print("   parent is revised too.")
 
+        replacing = sum(len(v) for k, v in buckets.items() if k in REPLACES_FROZEN)
+        if replacing:
+            print(f"\n~~ {replacing} revision(s) would REPLACE bytes already frozen.")
+            print("   Not blocking. SolidWorks rewrites a document completely on every")
+            print("   save, so this is more often a re-save than a design change --")
+            print("   opening a part and closing it is enough to cause it. If the")
+            print("   design really moved, bump REV in SolidWorks (configuration-")
+            print("   specific properties) and re-compile instead, so both revisions")
+            print("   exist. Merging replaces the frozen copy with today's bytes; the")
+            print("   copy it replaces stays in the patch that introduced it.")
+
         if blocking:
             print(f"\n{blocking} blocking problem(s) -- merge will refuse.")
             # One remedy per KIND of problem. A single "bump REV and re-export"
             # line is wrong advice for a staging directory that just needs
             # `derive` run over it.
-            if buckets.get(NEEDS_BUMP):
-                print("  content differs: SolidWorks rewrites a document completely on")
-                print("       every save, so this is MORE OFTEN a re-save than a design")
-                print("       change -- opening a part and closing it is enough. Check")
-                print("       whether the design actually moved. If it did, bump REV in")
-                print("       SolidWorks (configuration-specific properties) and")
-                print("       re-compile. If it did not, merging it as a --redline")
-                print("       replaces the frozen copy with today's bytes.")
             if buckets.get(BAD_REV):
-                print("  REV: set it in SolidWorks, in the CONFIGURATION-specific")
-                print("       properties, then re-compile.")
+                print("  REV: for CAD, set it in SolidWorks in the")
+                print("       CONFIGURATION-specific properties and re-compile. For a")
+                print("       KiCAD part, set `rev:` in the project's slimpdm.yaml.")
             if buckets.get(REV_SPLIT):
                 print("  REV disagrees: the part carries a REV on the configuration")
                 print("       AND one on the document, and they differ. The drawing")
@@ -275,8 +307,8 @@ def run(directory: str, quiet: bool = False) -> int:
                 print("       --rev N` stamps the configuration level and leaves the")
                 print("       document level alone, which is how they drift apart.")
             if buckets.get(NO_DERIVATIVES):
-                print("  derivatives: run `slimpdm derive <dir>`. The vault is")
-                print("       write-once, so a revision cannot gain them later.")
+                print("  derivatives: re-run compile with --derive-only. The vault")
+                print("       is write-once, so a revision cannot gain them later.")
             if buckets.get(NO_FILES):
                 print("  no files: the export is incomplete -- re-export.")
         else:

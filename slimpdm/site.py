@@ -50,6 +50,14 @@ DOWNLOADABLE = ("source", "slddrw", "step", "pdf", "dxf", "png")
 FILE_COLUMNS = ("source", "slddrw", "step", "pdf", "dxf", "png")
 VERSIONED = re.compile(r"^(?P<pn>.+)\.V(?P<rev>\d+)$", re.IGNORECASE)
 
+# Markers the SERVER fills in. A generated page is meant to survive being zipped
+# and mailed, so it must not carry links to a server that will not be there:
+# `site` writes the marker, `server._with_nav` turns it into an action, and a
+# copy on disk simply has one fewer button.
+FETCH_SLOT = '<span class="fetch-slot" data-patch="%s"></span>'
+COST_SLOT = '<span class="cost-slot" data-pn="%s"></span>'
+
+
 
 # -- loading ---------------------------------------------------------------
 
@@ -312,6 +320,21 @@ iframe.pdf { width:100%; height:820px; border:1px solid var(--line); border-radi
 input.pick { cursor:pointer; }
 .problems { background:#c3320f14; border:1px solid #c3320f55; border-radius:6px; padding:.5rem 1rem; }
 .problems li { font-family:ui-monospace,monospace; font-size:.8rem; }
+/* Replacing frozen bytes is not a problem -- nothing refuses over it -- so it
+   must not look like one. Amber against the error red. */
+.replacing { background:#b8860b14; border:1px solid #b8860b66; border-radius:6px;
+  padding:.5rem 1rem; margin:.6rem 0; font-size:.88rem; }
+/* Helper text sits BESIDE the control it explains, so it competes with it for
+   attention unless it is deliberately quieter. Small, muted, normal weight --
+   readable when looked for, invisible when not.
+   `.note` had NO rule at all, so every one of these rendered at full body
+   weight and the forms read as walls of prose. */
+.note, .hint { color:var(--muted); font-size:.8rem; font-weight:400; line-height:1.45; }
+p.note, p.hint { margin:.2rem 0 .8rem; max-width:70ch; }
+.bar .note, .bar .hint { flex:1 1 22ch; }
+/* Status is not helper text -- it says something is happening now. */
+.running { color:var(--accent); font-weight:600; }
+.warn { color:var(--warn); font-size:.9rem; }
 /* The header. Lives here because BOTH page families use this stylesheet --
    the generated pages and the server's own -- so there is one definition of
    what a page looks like rather than two that drift. */
@@ -390,7 +413,7 @@ try{ showView(localStorage.getItem('slimpdm-view')||'table'); }catch(e){ showVie
       '# slimpdm merge selection',
       '# slimpdm merge ' + SELECTION_DIR + ' --select <this file>'
         + (chosen().some(b => b.dataset.redline)
-           ? '  --redline --note "why"   (selection includes a redline)' : ''),
+           ? '  --note "why"   (replaces frozen bytes -- say why)' : ''),
       'staging: ' + SELECTION_DIR,
       'created: ' + JSON.stringify(stamp),
       'select:'
@@ -416,7 +439,7 @@ try{ showView(localStorage.getItem('slimpdm-view')||'table'); }catch(e){ showVie
       if(b.disabled) return;
       b.checked = how === 'all' ? true
                 : how === 'none' ? false
-                : !b.dataset.redline;   // 'changed' leaves redlines alone
+                : !b.dataset.redline;   // 'changed' leaves replacements alone
     });
     refresh();
   }));
@@ -698,17 +721,19 @@ def _merge_view(d: Path, recs: dict, page: Path, thumbs: dict) -> tuple:
         desc = recs.get(pn, {}).get("description", "")
         moved = vrev is not None and str(srev).strip().isdigit() and int(srev) != vrev
         # Anything mergeable is selectable. A part whose content differs
-        # without a REV bump CAN be merged -- as a redline, replacing the
-        # frozen copy -- so it gets a box, just not a ticked one. Only a
-        # genuine no-op is disabled.
-        redline = outcome == compare.NEEDS_BUMP
+        # without a REV bump CAN be merged -- it replaces the frozen copy, and
+        # what it replaces stays in the patch that introduced it -- so it gets
+        # a box, just not a ticked one. Ticking it IS the warning: no command
+        # refuses over it any more. Only a genuine no-op is disabled.
+        redline = outcome in compare.REPLACES_FROZEN
         pickable = outcome != compare.UNCHANGED
         if pickable:
             box = (
                 f'<input type="checkbox" class="pick" data-pn="{_esc(pn)}" '
                 f'data-rev="{_esc(srev)}"'
-                + (' data-redline="1" title="merging this replaces the frozen copy '
-                   '-- needs --redline"' if redline else " checked")
+                + (f' data-redline="1" title="REPLACES the frozen V{_esc(str(vrev))}'
+                   " -- its content moved without a REV bump. The copy it replaces"
+                   ' stays in the patch that introduced it."' if redline else " checked")
                 + ">"
             )
         else:
@@ -748,6 +773,7 @@ def _merge_view(d: Path, recs: dict, page: Path, thumbs: dict) -> tuple:
         )
 
     blocked = sum(n for o, n in counts.items() if o in compare.BLOCKING)
+    replacing = sum(n for o, n in counts.items() if o in compare.REPLACES_FROZEN)
     adds = counts.get(compare.NEW, 0)
     if blocked:
         banner = (f'<div class="problems"><b>{blocked} blocking problem(s) &mdash; '
@@ -756,6 +782,17 @@ def _merge_view(d: Path, recs: dict, page: Path, thumbs: dict) -> tuple:
         banner = (f'<p class="same">Clean. <b>{adds}</b> revision(s) would be frozen as '
                   f"patch <code>{_esc(vaultmod.stamp())}-{_esc(vaultmod.slug(d.name))}</code>."
                   "</p>")
+    if replacing:
+        # Not a problem, and nothing refuses over it -- but it is the one thing
+        # on this page you would want to have known before ticking the box.
+        banner += (
+            f'<div class="replacing"><b>{replacing} row(s) would REPLACE bytes already '
+            "frozen.</b> Their content moved without a REV bump &mdash; and since "
+            "SolidWorks rewrites a document completely on every save, that is more "
+            "often a re-save than a design change. They are unticked by default. "
+            "What they replace stays in the patch that introduced it and remains "
+            "fetchable.</div>"
+        )
     summary = " &middot; ".join(f"{n} {_esc(o)}" for o, n in sorted(counts.items()))
     # The selection is built and downloaded in the BROWSER -- a Blob and an
     # <a download>, which works from file:// and needs no server. The textarea
@@ -882,6 +919,124 @@ def _design_hashes(rec: dict) -> dict:
             if f.get("role") in compare.DESIGN_ROLES}
 
 
+# Vendor offers are loaded ONCE per `site` run and shared by every page. A
+# mutable holder rather than a module constant so the loader can fill it after
+# printing whatever was wrong with the files -- 174 pages each re-reading
+# vendors/ and each printing the same parse error is not a report, it is noise.
+_OFFERS = [{}]
+
+
+def _vault_lookup(hist: dict):
+    """
+    `(pn, rev) -> record` over an already-loaded vault history.
+
+    Built from `hist` rather than re-resolving the vault, because `site` has
+    just done that work and resolving again per page turned a 40-second run
+    into minutes the first time this was written the obvious way.
+    """
+    index: dict = {}
+    for pn, revs in hist.items():
+        for r in revs:
+            index[(pn, str(r["_rev"]))] = r
+        if revs:
+            index[(pn, None)] = revs[0]
+
+    def lookup(pn, rev):
+        return index.get((pn, str(rev))) or index.get((pn, None))
+
+    return lookup
+
+
+def _money(v, cur: str) -> str:
+    return "&mdash;" if v is None else (f"{v:,.2f} {cur}" if cur else f"{v:,.2f}")
+
+
+def render_rollup(pn, rev, lookup, offers) -> str:
+    """
+    Weight and cost for one revision, rolled up through its pinned BOM.
+
+    Static: it is arithmetic over records already on disk, so it belongs in the
+    generated page rather than behind a server. The cost is for a build of ONE
+    -- quantity breaks make other quantities a different question, and that one
+    is the command line's (`slimpdm cost <pn> --qty N`).
+    """
+    from . import rollup as rollupmod, vendors as vendorsmod
+
+    node = rollupmod.rollup(pn, rev, lookup)
+    if not node.children:
+        return ""      # a leaf part rolls up to itself; the table already says so
+
+    own, rolled = node.own, node.rolled
+    diff = rollupmod.discrepancy(node)
+    gap = ""
+    if diff is not None and abs(diff) > 0.05:
+        # A tenth of a pound is rounding; more than that means the BOM and the
+        # solid model disagree about what is in this assembly.
+        gap = (f'<p class="changed">SolidWorks and the BOM differ by '
+               f"{diff:+.2f} lb &mdash; something is modelled but not listed, or "
+               "listed but unweighed.</p>")
+    unweighed = (f'<p class="changed">{node.unknown:g} line item(s) carry no weight '
+                 "at all, so the roll-up is a lower bound.</p>"
+                 if node.unknown else "")
+
+    wrows = "".join(
+        f'<tr><td class="pn"><a href="{_esc(cpn)}.html">{_esc(cpn)}</a></td>'
+        f'<td class="num">{q:g}</td>'
+        f'<td class="num">{"&mdash;" if v is None else format(v, ".3f")}</td>'
+        f"<td>{'assembly' if is_asm else ('MISSING' if miss else '')}</td></tr>"
+        for cpn, crev, q, v, is_asm, miss in rollupmod.direct(node)
+    )
+    heavy = "".join(
+        f'<tr><td class="pn"><a href="{_esc(cpn)}.html">{_esc(cpn)}</a></td>'
+        f'<td class="num">{q:g}</td><td class="num">{v:.3f}</td></tr>'
+        for cpn, q, v in rollupmod.contributors(node, 10)
+    )
+
+    cost_html = ""
+    if offers:
+        lines, grand, unpriced = vendorsmod.cost(node, 1.0, offers)
+        cur = vendorsmod.currency_of(offers)
+        priced = [ln for ln in lines if ln.total is not None]
+        crows = "".join(
+            f'<tr><td class="pn">{_esc(ln.pn)}</td>'
+            f'<td class="num">{ln.qty:g}</td>'
+            f'<td class="num">{ln.bought:g}</td>'
+            f'<td class="num">{_money(ln.total, cur)}</td>'
+            f"<td>{_esc(ln.offer.vendor)}</td></tr>"
+            for ln in priced[:15]
+        )
+        missing = (f'<p class="changed">{len(unpriced)} of {len(lines)} parts have no '
+                   "vendor entry, so this is what the priced ones cost and nothing "
+                   "more.</p>" if unpriced else "")
+        cost_html = f"""<h4>Cost, one build</h4>
+{missing}
+<p class="same">priced parts total <b>{_money(grand, cur)}</b>
+({len(priced)} of {len(lines)})</p>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>part</th><th>need</th><th>buy</th><th>cost</th><th>vendor</th>
+</tr></thead><tbody>{crows}</tbody></table></div>"""
+
+    return f"""<h2>Roll-up</h2>
+{COST_SLOT % _esc(pn)}
+<ul class="stats">
+  <li><b>{"&mdash;" if own is None else format(own, ".2f")}</b><span>lb, measured</span></li>
+  <li><b>{"&mdash;" if rolled is None else format(rolled, ".2f")}</b><span>lb, from the BOM</span></li>
+  <li><b>{len(rollupmod.flatten(node))}</b><span>distinct parts</span></li>
+</ul>
+{gap}{unweighed}
+<h4>Its own BOM lines, heaviest first</h4>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>part</th><th>qty</th><th>lb</th><th></th>
+</tr></thead><tbody>{wrows}</tbody></table></div>
+<h4>Heaviest parts anywhere below it</h4>
+<p class="note">leaves only &mdash; a subassembly and its contents are not added
+together</p>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>part</th><th>qty</th><th>lb</th>
+</tr></thead><tbody>{heavy}</tbody></table></div>
+{cost_html}"""
+
+
 def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_=None) -> str:
     blocks = []
     for i, rec in enumerate(revs):
@@ -934,6 +1089,16 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
   <div class="two"><div>{hero}<table class="kv">{_meta_rows(rec)}</table>
   <p class="links">{links}</p></div><div>{pdf_html}{bom_html}</div></div>
 </div>""")
+    # Weight and cost for the LATEST revision only. Every revision has its own
+    # figures, but the question is almost always about the current one, and
+    # thirteen roll-up tables down one page answers it worse than one does.
+    rollup_html = ""
+    try:
+        rollup_html = render_rollup(pn, revs[0]["_rev"], _vault_lookup(hist or {}),
+                                    _OFFERS[0])
+    except Exception as exc:
+        print(f"  {pn}: roll-up skipped -- {exc}")
+
     used = _where_used_vault(hist or {}, pn)
     if used:
         rows = "".join(
@@ -957,6 +1122,7 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
 {_flip(prev, next_)}
 <h1>{_esc(pn)}</h1>
 <p class="sub">{_esc(revs[0].get("description") or "")} &middot; {len(revs)} revision(s)</p>
+{rollup_html}
 {used_html}
 <h2>History</h2>
 {"".join(blocks)}
@@ -981,14 +1147,24 @@ def render_patches(vault: Path, page: Path) -> str:
             f'<td>{_esc(r.get("source"))}</td></tr>'
             for r in sorted(revs, key=lambda r: str(r.get("pn")))
         )
-        flag = '<span class="flag">redline</span>' if meta.get("redline") else ""
+        flag = ('<span class="flag warn">replaced frozen bytes</span>'
+                if meta.get("redline") else "")
+        # The parts list is COLLAPSED. A patch that froze 174 revisions puts
+        # 174 rows between you and the next patch, which turns the one view
+        # that answers "what happened, and when" into a scroll. The heading,
+        # the date, the count and the note are what you read; the parts are
+        # what you open when one of those makes you want to.
         blocks.append(f"""<div class="rev" id="{_esc(patch.name)}">
   <h3>{_esc(patch.name)} {flag}</h3>
   <p class="when">{_esc(meta.get("created") or "unknown")} &middot; {len(revs)} revision(s)</p>
   <p class="desc">{_esc(meta.get("note") or "")}</p>
-  <div class="wrap"><table class="grid-t">
-  <thead><tr><th>part</th><th>rev</th><th>source</th></tr></thead>
-  <tbody>{rows}</tbody></table></div>
+  {FETCH_SLOT % _esc(patch.name)}
+  <details class="parts">
+    <summary>{len(revs)} part(s)</summary>
+    <div class="wrap"><table class="grid-t">
+    <thead><tr><th>part</th><th>rev</th><th>source</th></tr></thead>
+    <tbody>{rows}</tbody></table></div>
+  </details>
 </div>""")
     body = f"""<a class="back" href="index.html">&larr; vault</a>
 <h1>patches</h1>
@@ -1065,6 +1241,15 @@ def run(directory: str, out: str | None = None, thumb: int = 400,
         if not outdir.is_absolute():
             outdir = root / outdir
     outdir.mkdir(parents=True, exist_ok=True)
+
+    # Once per run, not once per page, and printed once. See _OFFERS.
+    from . import vendors as vendorsmod
+
+    _OFFERS[0], vproblems = vendorsmod.load()
+    for prob in vproblems:
+        print(f"  vendors: {prob}")
+    if _OFFERS[0]:
+        print(f"  vendor prices for {len(_OFFERS[0])} part number(s)")
 
     if vault_mode:
         hist = load_vault(d)

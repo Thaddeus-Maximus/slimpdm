@@ -87,6 +87,10 @@ its own — for a development release, `compile` alone is the whole job.
 | `props` | yes | one-time migration: document-level properties → configuration-specific, stamp `REV` |
 | `site` | no | write browsable pages for a release or the vault |
 | `server` | no | the same operations from a browser, on 127.0.0.1 |
+| `kicad` | no | zip a KiCAD project into a staging directory as a part |
+| `fetch-patch` | no | copy out everything ONE patch froze |
+| `weight` | no | roll a nested BOM up into a weight, and say where it comes from |
+| `cost` | no | what an assembly costs to buy, from `vendors/` |
 | `usage` | no | which geometry an assembly actually references |
 | `sw-probe` | yes | report what this SolidWorks install's COM surface really returns |
 
@@ -146,6 +150,103 @@ SolidWorks and re-compile. The bump decision reads **design files only**
 (`source`, `slddrw`) — SolidWorks derivative export is not byte-reproducible, so hashing
 STEPs into it made re-compiling an untouched tree report every part as changed.
 
+### `merge`
+
+Freezes a staging directory into the vault as one timestamped patch.
+
+**Write-once at the file level, not the revision level.** No patch is ever
+edited. Re-staging a revision whose content moved does not rewrite anything
+either: the new bytes land in a new patch, the old ones stay in the patch that
+introduced them, and `resolve` prefers the later patch. That is the whole reason
+the vault is a stack of patches rather than a directory of current files.
+
+So replacing a frozen revision needs no flag. It used to need `--redline`, which
+waived *every* blocking problem at once — including "no derivatives", which
+freezes an incomplete revision into a vault that can never complete it. The fact
+is still recorded (`redline` in the revision index, `redline: true` in
+`PATCH.yaml`), the Merge view leaves those rows unticked and says what ticking
+one does, and the merge page turns amber and names them. Saying so beforehand is
+the front end's job; refusing is nobody's.
+
+What still blocks is data that is *wrong* rather than newer: a REV that is not a
+number, a REV the drawing contradicts, a record with no files, a revision with no
+derivatives. No flag waives those.
+
+### `kicad`
+
+```bash
+slimpdm kicad pcb/mainboard -o build/V6      # into an existing staging directory
+```
+
+Zips the whole project — schematic, layout, footprints, fab outputs — and that
+zip *is* the part. Its role is `source`, not an artifact: edit the board and
+`compare` says the content moved, exactly as it does for an `.SLDPRT`.
+
+Identity comes from a sidecar, since there are no SolidWorks properties to read:
+
+```yaml
+# slimpdm.yaml, beside the .kicad_pro
+pn: SC-E001
+rev: 3
+description: Main controller board
+```
+
+The zip is written with fixed member order and a fixed timestamp, so re-zipping
+an unchanged project is byte-identical and reads as unchanged. Backups,
+autosaves and `.kicad_prl` are excluded — they change without the design
+changing.
+
+### `weight` and `cost`
+
+```bash
+slimpdm weight SC-A013            # where the 6.99 lb comes from
+slimpdm cost   SC-A013 --qty 10   # what ten of them cost to buy
+```
+
+**Weight is measured; cost is accumulated.** SolidWorks computes an assembly's
+mass from geometry, so an assembly already knows what it weighs and its BOM is a
+*decomposition* of that figure — which is why both numbers are reported. When
+they disagree, the gap is the finding: something modelled but not listed, or
+listed but unweighed. Nothing computes a cost, so there the sum is the only
+answer.
+
+**Missing is never zero.** A part with no weight and a part weighing nothing are
+different facts. Both commands report how many line items they could not value,
+because a total over a partly-valued BOM is a lower bound wearing a total's
+clothes.
+
+Only leaves are priced: a subassembly is made, not bought, and pricing it as
+well as its contents doubles every figure.
+
+### `vendors/`
+
+One file per vendor, YAML or JSON, keyed by our part number:
+
+```yaml
+# vendors/mcmaster.yaml
+vendor: McMaster-Carr
+currency: USD
+parts:
+  SC-0303:
+    sku: 91290A115
+    moq: 1
+    breaks:
+      - {qty: 1,   price: 0.42}
+      - {qty: 50,  price: 0.31}
+      - {qty: 100, price: 0.24}
+```
+
+A break is a **floor, not a bracket**: `qty: 50` means "50 or more, each at that
+price". A quantity below the lowest break is not priced at all rather than
+extrapolated — vendors do not sell one at the hundred-off price. Several files
+may offer the same part; `cost` picks the cheapest **by total**, since a vendor
+with a 100-piece minimum can quote the lowest each and still be wrong for a build
+of three.
+
+Vendor files are not in the vault, deliberately. A price is not a revision: it
+changes without the part changing, and freezing it write-once would mean a new
+revision of a bolt every time a quote expired.
+
 ## Two front ends, one interface
 
 `api.py` is the only place an operation is orchestrated — resolving a build
@@ -190,7 +291,8 @@ The tree slimpdm is *run against*:
   cad/                  working set
   vault/                write-once -- patches
   build/                staging directories, rebuilt at will
-  vendors/              purchased-part pricing
+  tmp/                  where `fetch-patch` lands by default
+  vendors/              purchased-part pricing, editable, NOT versioned
 ```
 
 This repo:
@@ -220,6 +322,9 @@ slimpdm/
       jobs.py           one worker, one queue
       spec.py           build specs
       titleblock.py     what goes into a drawing's title block at PDF time
+      kicad.py          KiCAD projects as parts
+      rollup.py         nested-BOM traversal: weight, cost, counts
+      vendors.py        price structures, and picking the cheapest offer
       store.py          hashing, and YAML/JSON index reading and writing
 ```
 
@@ -256,13 +361,20 @@ a 2 lb steel bracket is 2.5 mm long.
 
 - [x] Migrate this to a standalone repo. Rename to 'slimpdm'. Make it its own repo. It would be invoked as: `cd /d/sc/hardware && slimpdm <command>` ; thus the same folder structure could be propped up somewhere else (/d/thf/thf-ssact/ for instance) and slimpdm could be ran from there.
     - [x] the base title should be /d/working/directory then, not sc-pdm
-    - [x] make sure everything is scrubbed of references to 'sc' and 'stockcropper'. **Except measured examples** — "SC-0250's drawing printed REV 6 while its record said 5" is evidence, and a comment that cites a part number nobody can look up is worth less than one that does.
-- [ ] Better command line doc; make it clear that `slimpdm server` is preferable
-- [ ] In patches view, collapse the parts list unless expanded.
-- [ ] Anything that's a tooltip should be faint, e.g. the "saved as cad/NAME.build.yaml..." text in the new build spec, the "paths are relative to the spec....", "required -- goes into RELEASED BY..."
-- [ ] have a way to actually fetch a particular patch into a folder (default to tmp/patch_name)
-- [ ] KiCAD export (.zip the whole thing, for now, I guess?)
-- [ ] weight viewer breakdown
-- [ ] vendor data (see above ideas on vendors; needs much more fleshed out). objective: build price structure, answer how much an entire assembly costs. basically.
-- [ ] `merge --redline` waives the **whole** review gate, not just "a frozen revision exists and differs". It lets `no derivatives`, `REV is not a positive integer` and `REV disagrees with the document-level one` through too — so a note explaining a redline also buys you an incomplete revision frozen forever. It should waive only `content differs, REV not bumped`.
+    - [x] make sure everything is scrubbed of references to 'sc' and 'stockcropper'. **Except measured examples** — "SC-0250's drawing printed REV 6 while its record said 5" is evidence, and a comment citing a part number nobody can look up is worth less than one that does.
+- [x] Better command line doc; make it clear that `slimpdm server` is preferable
+- [x] In patches view, collapse the parts list unless expanded.
+- [x] Anything that's a tooltip should be faint — `.note` had no CSS rule at all, so every one rendered at full body weight.
+- [x] have a way to actually fetch a particular patch into a folder (default to tmp/patch_name)
+- [x] KiCAD export (.zip the whole thing, for now, I guess?)
+- [x] weight viewer breakdown
+- [x] vendor data — `vendors/*.yaml`, price breaks, MOQ, cheapest-by-total, assembly cost at any build quantity
+- [x] Redlines are no longer a gate. `--redline` waived the *whole* review gate, not just "a frozen revision exists and differs"; the warning is now purely front-end.
 
+### next
+
+- [ ] Vendor data is one round of design, not a finished system. No on-hand stock, no reservations, no currency conversion (a mixed-currency total refuses to label itself rather than adding dollars to euros), no quote expiry, no "who did we actually buy from last time".
+- [ ] `cost` prices leaves only, so a subassembly you *buy* is priced correctly only because it has no BOM in the index. If a bought subassembly ever gets one, it will be priced as though it were made.
+- [ ] KiCAD is a zip and nothing more — no netlist parsing, no BOM extraction, so a board contributes no line items to the cost of the assembly holding it.
+- [ ] Job history is per-process; restarting the server loses it.
+- [ ] `fetch --open` verification reads `IComponent2::GetPathName`, which returns the *stored* reference rather than where a document loaded from, so it cannot tell a real containment failure from a stale path.
