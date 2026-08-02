@@ -236,6 +236,10 @@ button, .btn { font:inherit; font-size:.85rem; padding:.3rem .8rem; cursor:point
 button:hover, .btn:hover { border-color:var(--accent); color:var(--accent); }
 button.go { border-color:var(--accent); color:var(--accent); font-weight:600; }
 button.danger { border-color:var(--warn); color:var(--warn); }
+h1.prompt { font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:1.15rem; font-weight:500; letter-spacing:-.01em; word-break:break-all; }
+h1.prompt .cwd { color:var(--muted); }
+h1.prompt .sigil { color:var(--accent); font-weight:700; margin:0 .15rem; }
 textarea { width:100%; min-height:260px; font-family:ui-monospace,monospace;
   font-size:.85rem; background:var(--card); color:var(--fg);
   border:1px solid var(--line); border-radius:6px; padding:.7rem; }
@@ -315,8 +319,13 @@ def page_index() -> bytes:
         for d, n in _cad_dirs()
     )
 
-    return _page(paths.label(), crumbs=[(None, paths.label())],
-                 body=f"""<h1>{_esc(paths.label())}</h1>{banner}
+    # The front page names itself the way you got here: the tree, then the
+    # command. Both halves carry information -- WHICH project, and that this is
+    # the server rather than a page someone generated and mailed you -- and a
+    # browser tab shows enough of it to tell two open trees apart.
+    return _page(prompt(), crumbs=[(None, paths.label())],
+                 body=f"""<h1 class="prompt"><span class="cwd">{_esc(paths.label())}</span>
+<span class="sigil">~$</span> slimpdm server</h1>{banner}
 <h2>Vault</h2>{vault_row}
 <h2>Builds</h2>{builds}
 <h2>Build specs</h2>{specs}
@@ -357,6 +366,11 @@ async function createSpec(){
   location.href = '/spec/' + j.path;
 }
 """)
+
+
+def prompt() -> str:
+    """`D:/SC/hardware ~$ slimpdm server` -- what the front page calls itself."""
+    return f"{paths.label()} ~$ slimpdm server"
 
 
 def _cad_dirs() -> list:
