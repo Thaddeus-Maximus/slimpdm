@@ -1,0 +1,206 @@
+"""
+The operations, as functions. The ONLY place they are orchestrated.
+
+`cli.py` parses arguments and calls in here. `server.py` handles requests and
+calls in here. Neither contains logic the other lacks, so neither can become
+the untested path -- which is the whole reason this module exists rather than
+the web shelling out to the command line, or duplicating what `cli` decides.
+
+What lives here is the deciding: resolving a build spec to its sources and
+output, working out whether recovery is on, choosing the index-and-artifacts
+path or the artifacts-only one. What lives in `export` / `derive` / `compare` /
+`merge` / `fetch` / `site` is the doing.
+
+Every function returns an exit code with the same meaning the CLI has always
+given it: 0 fine, 1 finished with problems, 2 refused to start.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Iterable, Optional
+
+from . import paths
+
+
+class Refused(Exception):
+    """The request was not actionable. Carries the message a user should see."""
+
+
+def resolve_targets(
+    targets: Optional[Iterable[str]] = None,
+    out: Optional[str] = None,
+) -> tuple:
+    """
+    (sources, output, spec) from what was asked for.
+
+    A build spec is recognised by extension -- CAD is `.SLDASM`/`.SLDPRT`, so
+    there is nothing to disambiguate. Raises `Refused` rather than printing,
+    because one caller wants a message on stdout and the other wants it in a
+    response body.
+    """
+    from . import spec as specmod
+
+    targets = [str(t) for t in (targets or [])]
+    found = [t for t in targets if specmod.looks_like_spec(t)]
+    s = None
+    if found:
+        if len(found) > 1 or len(targets) > 1:
+            raise Refused("give ONE build spec, or a list of CAD files -- not both")
+        s = specmod.load(found[0])       # raises with a readable message
+        targets = [str(p) for p in s.sources]
+        out = out or s.output            # an explicit -o still wins
+    if not targets:
+        raise Refused("nothing to compile: name a build spec or one or more CAD files")
+    if not out:
+        raise Refused("no output directory: pass -o <dir>, or compile a build spec")
+    return targets, out, s
+
+
+def recovery_dirs(recover: Optional[str] = None, recover_released: bool = False) -> list:
+    """
+    Where to look for already-released artifacts.
+
+    Regeneration is the default. Reusing a RELEASED artifact is correct only
+    when the CAD being compiled is the generation that was released -- a
+    once-ever job -- so it is opt-in.
+    """
+    from . import derive
+
+    if recover:
+        return recover.split(",")
+    return derive.DEFAULT_RECOVER if recover_released else []
+
+
+def compile(
+    targets: Optional[Iterable[str]] = None,
+    out: Optional[str] = None,
+    derive_only: bool = False,
+    no_derive: bool = False,
+    recover: Optional[str] = None,
+    recover_released: bool = False,
+    only: Optional[str] = None,
+    stamp: Optional[str] = None,
+    released_date: Optional[str] = None,
+    watermark: Optional[str] = None,
+    limit: Optional[int] = None,
+    dry_run: bool = False,
+    build_site: bool = True,
+) -> int:
+    """CAD -> a staging directory: index, BOM, and STEP/PDF/DXF/PNG."""
+    from . import derive as derivemod, export, titleblock
+
+    # Normalized here, at the one point both front ends pass through, so a bad
+    # date fails before SolidWorks opens rather than an hour in. Refused rather
+    # than guessed: a misparsed date prints a wrong release date onto every
+    # drawing in the build and nothing downstream would question it.
+    try:
+        marks = titleblock.Stamp.build(by=stamp or "", on=released_date or "",
+                                       watermark=watermark or "")
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    print(f"title block: {marks.describe()}")
+
+    sources, outdir, s = resolve_targets(targets, out)
+    if s is not None:
+        print(f"{s.path.name}: {s.name} <- {len(sources)} sources")
+
+    roles = set(only.split(",")) if only else None
+    recover_dirs = recovery_dirs(recover, recover_released)
+
+    if derive_only:
+        # Resume: the index is already there, only the artifacts are missing.
+        # This is the one path that still works over the staging copies,
+        # because the originals may no longer be at hand.
+        return derivemod.run(
+            outdir,
+            recover_dirs=recover_dirs,
+            only=roles,
+            stamp=marks,
+            dry_run=dry_run,
+            limit=limit,
+        )
+    return export.run(
+        sources,
+        outdir,
+        dry_run=dry_run,
+        derive=not no_derive,
+        recover_dirs=recover_dirs,
+        only=roles,
+        stamp=marks,
+        build_site=build_site,
+    )
+
+
+def compare(directory: str) -> int:
+    from . import compare as cmp
+
+    return cmp.run(directory)
+
+
+def merge(
+    directory: str,
+    dry_run: bool = False,
+    redline: bool = False,
+    note: str = "",
+    patch_name: str = "",
+    select: str = "",
+) -> int:
+    from . import merge as mergemod
+
+    return mergemod.run(
+        directory,
+        dry_run=dry_run,
+        redline=redline,
+        note=note,
+        patch_name=patch_name,
+        select=select,
+    )
+
+
+def fetch(target: str, into: str, open_sw: bool = False) -> int:
+    from . import fetch as fetchmod
+
+    return fetchmod.run(target, into, open_sw=open_sw)
+
+
+def site(directory: str, out: Optional[str] = None, thumb: int = 400,
+         open_browser: bool = False) -> int:
+    from . import site as sitemod
+
+    return sitemod.run(directory, out=out, thumb=thumb, open_browser=open_browser)
+
+
+# -- discovery, for a UI that has to offer choices --------------------------
+
+def builds() -> list:
+    """Staging directories under build/ that look compiled."""
+    b = paths.build_dir()
+    if not b.is_dir():
+        return []
+    from . import store
+
+    out = []
+    for d in sorted(b.iterdir()):
+        if not d.is_dir():
+            continue
+        if store.find_index(d, "EXPORT"):
+            out.append(d)
+    return out
+
+
+def specs() -> list:
+    """Build specs anywhere in the CAD directories."""
+    root = paths.repo_root()
+    out = []
+    for sub in ("cad", "cad-v5"):
+        d = root / sub
+        if d.is_dir():
+            out += sorted(d.glob("*.yaml")) + sorted(d.glob("*.yml"))
+    return [p for p in out if p.name.lower() != "export.yaml"]
+
+
+def vault_ready() -> bool:
+    from . import vault
+
+    return bool(vault.patch_dirs())

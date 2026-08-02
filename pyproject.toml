@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slimpdm"
+version = "1.0.0"
+description = "PDM that actually makes life easier: SOLIDWORKS is the source of truth, the vault is write-once"
+requires-python = ">=3.11"
+# comtypes, not pywin32, and that is load-bearing -- GetPackAndGo is
+# unreachable through IDispatch::Invoke and works over the vtable. See
+# slimpdm/solidworks.py and docs/DECISIONS.md 14.5.
+dependencies = ["comtypes", "PyYAML", "Pillow"]
+
+[project.scripts]
+slimpdm = "slimpdm.cli:main"
+
+[tool.setuptools]
+packages = ["slimpdm"]

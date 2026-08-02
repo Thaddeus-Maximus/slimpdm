@@ -1,0 +1,838 @@
+"""
+`slimpdm server` -- the same operations, driven from a browser.
+
+    slimpdm server            http://127.0.0.1:8713
+
+Navigate the vault, the builds, and the CAD directories; edit a build spec and
+run it; review what a merge would do and run it; request a fetch.
+
+**The CLI is not going anywhere.** Both front ends call `api`, which is the
+only place an operation is orchestrated. Nothing here reimplements a command,
+and nothing here shells out to one.
+
+Three constraints shape it:
+
+  - **127.0.0.1 only.** Every action writes to the tree and one of them writes
+    to the vault. Nothing else on the network can reach it, which is why there
+    is no login. `--host` exists but says what it is doing.
+  - **One worker.** There is one SolidWorks and two compiles would fight over
+    it; documents left open by one run resolve references for the other, which
+    is the wrong-geometry hazard the whole system exists to prevent (design doc
+    5.1). Everything goes through `jobs.RUNNER`.
+  - **Every action is confirmed, server-side.** A POST without a matching
+    `confirm` is refused whatever the page did, so a stray fetch or a
+    mis-scripted request cannot freeze a revision.
+
+Static pages come from `site`, generated on demand and served from disk -- the
+browser view and the `slimpdm site` output are the same thing, so there is one
+renderer to keep right.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import mimetypes
+import re
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from . import api, jobs, paths, site as _site, spec as specmod, store, titleblock
+
+DEFAULT_PORT = 8713
+_LOCK = threading.Lock()
+
+# A spec name becomes both a filename and a release directory under build/, so
+# it is whitelisted rather than sanitized -- no separators, no `..`, no drive
+# letters, nothing a path join could reinterpret.
+SPEC_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# What a new spec starts as. The `sources:` key is already there because it is
+# the only required one, and an empty textarea makes you go and look up what a
+# build spec is shaped like.
+NEW_SPEC_YAML = """sources:
+  - SC-A013.SLDASM
+"""
+
+
+# -- helpers ---------------------------------------------------------------
+
+def _esc(v) -> str:
+    return html.escape("" if v is None else str(v))
+
+
+def _inside(root: Path, target: Path) -> bool:
+    """Path-traversal guard: `target` must actually live under `root`."""
+    try:
+        target.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _site_dir(kind: str, name: str):
+    """(source directory, directory the pages live in) for a browsable thing."""
+    root = paths.repo_root()
+    if kind == "vault":
+        return paths.vault_dir(), paths.build_dir() / "vault-site"
+    d = (paths.build_dir() / name)
+    if not _inside(paths.build_dir(), d) or not d.is_dir():
+        return None, None
+    return d, d
+
+
+MERGE_SLOT = '<div id="merge-run"></div>'
+
+# The header, defined once and used by BOTH the server's own pages and the
+# generated ones it serves. Two headers that drift is how "which page am I on"
+# becomes a question -- and the generated pages arrive with their own
+# stylesheet, so the bar carries its own styling rather than depending on one.
+def nav(crumbs, jobs_here: bool = False) -> str:
+    """
+    The header: a breadcrumb trail on the left, jobs on the right.
+
+    `crumbs` is [(href or None, label)] from the root down to where you are.
+    The last one is the current place and is not a link -- a breadcrumb that
+    links to the page you are on is just a lie about where you can go.
+
+    Defined once and used by both the server's own pages and the generated ones
+    it serves, so there is one answer to what a page looks like.
+    """
+    trail = []
+    for href, label in crumbs:
+        trail.append(
+            f'<a href="{href}">{_esc(label)}</a>' if href
+            else f'<span class="here">{_esc(label)}</span>'
+        )
+    left = '<span class="sep">/</span>'.join(trail)
+    busy = jobs.RUNNER.busy()
+    n = jobs.RUNNER.waiting()
+    tag = "jobs"
+    if busy:
+        tag = f"running{f' +{n}' if n else ''}"
+    right = (f'<span class="here">{tag}</span>' if jobs_here
+             else f'<a class="{"busy" if busy else ""}" href="/jobs">{tag}</a>')
+    return f'<div id="pdmnav"><div class="crumbs">{left}</div><div>{right}</div></div>'
+
+
+def _stale(src: Path, out: Path) -> bool:
+    """
+    Do the pages need regenerating?
+
+    True when `index.html` is missing, older than any record it was built from,
+    or older than the renderer itself. That last one matters more than it
+    sounds: without it, every page written before a change to `site.py` keeps
+    being served, and the fix looks like it did not work.
+
+    Records only -- not artifacts. A STEP is regenerated on every compile with
+    different bytes (DECISIONS.md 14.6), so comparing against those would mean
+    rebuilding the pages every time regardless of whether anything changed.
+    """
+    index = out / "index.html"
+    if not index.exists():
+        return True
+    try:
+        page = index.stat().st_mtime
+    except OSError:
+        return True
+    if Path(__file__).with_name("site.py").stat().st_mtime > page:
+        return True
+    for p in src.rglob("*.yaml"):
+        try:
+            if p.stat().st_mtime > page:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _with_nav(data: bytes, name: str, target: Path, out: Path) -> bytes:
+    """
+    Add a navigation strip to a page as it is SERVED, not as it is written.
+
+    The generated pages have to work two ways: opened from disk, and zipped and
+    handed to a vendor. A link to `/` is meaningless in both of those, so it
+    cannot be baked in -- but browsing without a way back up is its own kind of
+    broken. Injecting here gives the server-driven view its backlinks and
+    leaves the file on disk portable.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    if "<body>" not in text or 'id="pdmnav"' in text:
+        return data
+    # Depth below the served root, so "up" works from a detail page too.
+    try:
+        depth = len(target.relative_to(out).parts) - 1
+    except ValueError:
+        depth = 0
+    up = "../" * depth
+    label = "vault" if name == "vault" else name
+    crumbs = [("/", paths.label())]
+    leaf = target.stem
+    if leaf == "index":
+        crumbs.append((None, label))
+    else:
+        # Deeper than the index, so the section becomes a link and the page
+        # itself is the end of the trail.
+        crumbs.append((f"{up}index.html", label))
+        crumbs.append((None, leaf))
+    bar = nav(crumbs)
+    text = text.replace("<body>", f"<body>{bar}", 1)
+
+    # The only route to a merge is through the Merge view, where what would be
+    # frozen is on the screen above it. It is not on the front page and not in
+    # the nav: freezing into a write-once vault should cost a review, not a
+    # click from a list. The page leaves a marker; only the server fills it,
+    # so a copy opened from disk carries no dead action.
+    if name != "vault" and MERGE_SLOT in text:
+        text = text.replace(
+            MERGE_SLOT,
+            f'<a class="runmerge" href="/merge/{_esc(name)}">'
+            f"review and run this merge &rarr;</a>",
+            1,
+        )
+    return text.encode("utf-8")
+
+
+# ONE stylesheet. The shared look comes from `site`, which the generated pages
+# already carry; this adds only what the server's own pages need on top, so a
+# change to the palette or the header lands on every page at once.
+CSS = _site.CSS + """
+.row { display:flex; gap:.75rem; align-items:center; padding:.45rem .6rem;
+  border-bottom:1px solid var(--line); }
+.row:hover { background:var(--card); }
+.row .name { font-family:ui-monospace,monospace; flex:1; }
+.row .meta { color:var(--muted); font-size:.82rem; }
+button, .btn { font:inherit; font-size:.85rem; padding:.3rem .8rem; cursor:pointer;
+  text-decoration:none; background:var(--card); color:var(--fg);
+  border:1px solid var(--line); border-radius:5px; }
+button:hover, .btn:hover { border-color:var(--accent); color:var(--accent); }
+button.go { border-color:var(--accent); color:var(--accent); font-weight:600; }
+button.danger { border-color:var(--warn); color:var(--warn); }
+textarea { width:100%; min-height:260px; font-family:ui-monospace,monospace;
+  font-size:.85rem; background:var(--card); color:var(--fg);
+  border:1px solid var(--line); border-radius:6px; padding:.7rem; }
+pre.log { background:var(--card); border:1px solid var(--line); border-radius:6px;
+  padding:.8rem; font-size:.8rem; max-height:70vh; overflow:auto; white-space:pre-wrap; }
+.state { font-size:.75rem; padding:.1rem .5rem; border-radius:3px; border:1px solid var(--line); }
+.state.running { border-color:var(--accent); color:var(--accent); }
+.state.failed { border-color:var(--warn); color:var(--warn); }
+"""
+
+CONFIRM_JS = """
+// Every action is confirmed here AND refused server-side without a matching
+// token, so a stray request cannot freeze a revision on its own.
+async function act(url, body, what){
+  if(!confirm(what)) return;
+  body.confirm = 'yes';
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+                              body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok){ alert(j.error || ('failed: ' + r.status)); return; }
+  if(j.job) location.href = '/jobs/' + j.job;
+  else location.reload();
+}
+"""
+
+
+def _page(title: str, body: str, script: str = "", refresh: int = 0,
+          crumbs=None, jobs_here: bool = False) -> bytes:
+    meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
+    return (f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">{meta}
+<title>{_esc(title)}</title><style>{CSS}</style></head><body>
+{nav(crumbs or [(None, paths.label())], jobs_here)}
+{body}
+<script>{CONFIRM_JS}{script}</script></body></html>""").encode("utf-8")
+
+
+# -- pages -----------------------------------------------------------------
+
+def page_index() -> bytes:
+    running = jobs.RUNNER.busy()
+    waiting = jobs.RUNNER.waiting()
+    banner = ""
+    if running:
+        banner = (f'<p class="note">running: <a href="/jobs/{running.id}">'
+                  f"{_esc(running.label)}</a>"
+                  + (f" &middot; {waiting} queued" if waiting else "") + "</p>")
+
+    vault_row = (
+        '<div class="row"><span class="name"><a href="/browse/vault/">vault</a></span>'
+        f'<span class="meta">{len(__import__("slimpdm.vault", fromlist=["x"]).patch_dirs())} patches</span>'
+        '<a class="btn" href="/regen/vault/">rebuild pages</a></div>'
+        if api.vault_ready() else '<p class="note">no vault yet</p>'
+    )
+
+    builds = "".join(
+        f'<div class="row"><span class="name"><a href="/browse/{_esc(b.name)}/">{_esc(b.name)}</a></span>'
+        f'<span class="meta">{len(list(store.iter_indexes(b))) - 1} parts</span>'
+        f'<a class="btn" href="/regen/{_esc(b.name)}/">rebuild pages</a></div>'
+        for b in api.builds()
+    ) or '<p class="note">nothing compiled yet</p>'
+
+    specs = "".join(
+        f'<div class="row"><span class="name"><a href="/spec/{_esc(_relspec(p))}">'
+        f"{_esc(p.parent.name)}/{_esc(p.name)}</a></span>"
+        f'<span class="meta">{len(_spec_sources(p))} sources</span>'
+        f'<a class="btn" href="/spec/{_esc(_relspec(p))}">edit &amp; run</a></div>'
+        for p in api.specs()
+    ) or '<p class="note">no build specs found in cad/ or cad-v5/</p>'
+
+    # Every directory holding CAD, not a hardcoded pair -- `cad-v6` should
+    # appear the day it is created, without editing this file. An <option>'s
+    # LABEL is its text content, not its value: written value-only they render
+    # as a dropdown of blank rows, which is exactly how this shipped once.
+    opts = "".join(
+        f'<option value="{_esc(d)}">{_esc(d)} ({n} files)</option>'
+        for d, n in _cad_dirs()
+    )
+
+    return _page(paths.label(), crumbs=[(None, paths.label())],
+                 body=f"""<h1>{_esc(paths.label())}</h1>{banner}
+<h2>Vault</h2>{vault_row}
+<h2>Builds</h2>{builds}
+<h2>Build specs</h2>{specs}
+<details id="newspec"><summary>new build spec</summary>
+<div class="bar">
+  <label>name <input id="ns-name" size="14" placeholder="V6TEST"></label>
+  <label>in <select id="ns-dir">{opts}</select></label>
+  <span class="note">saved as <code id="ns-path">cad/NAME.build.yaml</code>,
+  compiles to <code id="ns-out">build/NAME</code></span>
+</div>
+<textarea id="ns-yaml" spellcheck="false">{_esc(NEW_SPEC_YAML)}</textarea>
+<div class="bar">
+  <button class="go" onclick="createSpec()">create</button>
+  <span class="note">paths are relative to the spec, so a bare filename means
+  the directory it sits in. Creates the file and opens it &mdash; it does not
+  compile</span>
+</div>
+</details>
+<p class="note">Everything here runs the same functions <code>slimpdm</code> runs.
+The command line is unchanged.</p>""", script="""
+const N = document.getElementById('ns-name'), D = document.getElementById('ns-dir');
+function slug(){ return (N.value.trim() || 'NAME').replace(/[^A-Za-z0-9._-]/g,'-'); }
+function echo(){
+  document.getElementById('ns-path').textContent = D.value+'/'+slug()+'.build.yaml';
+  document.getElementById('ns-out').textContent  = 'build/'+slug();
+}
+N.addEventListener('input', echo); D.addEventListener('change', echo); echo();
+
+async function createSpec(){
+  if(!N.value.trim()){ alert('the spec needs a name'); return; }
+  const r = await fetch('/api/spec', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name:N.value, dir:D.value,
+                            text:document.getElementById('ns-yaml').value,
+                            confirm:'yes'})});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){ alert(j.error || 'could not create it'); return; }
+  location.href = '/spec/' + j.path;
+}
+""")
+
+
+def _cad_dirs() -> list:
+    """
+    (name, file count) for every top-level directory holding CAD.
+
+    Discovered rather than listed, so `cad-v6` shows up the day it exists. It
+    is also the whitelist `_new_spec` checks `dir` against -- one source for
+    both, so the dropdown and the guard cannot disagree.
+    """
+    out = []
+    for q in sorted(paths.repo_root().iterdir()):
+        if not q.is_dir() or q.name.startswith("."):
+            continue
+        n = sum(1 for f in q.glob("*.SLD*")
+                if f.suffix.upper() in (".SLDASM", ".SLDPRT"))
+        if n:
+            out.append((q.name, n))
+    return out
+
+
+def _today_iso() -> str:
+    """What an `<input type=date>` wants. titleblock normalizes it back."""
+    from datetime import date
+
+    return date.today().isoformat()
+
+
+def _relspec(p: Path) -> str:
+    return str(p.relative_to(paths.repo_root())).replace("\\", "/")
+
+
+def _spec_sources(p: Path) -> list:
+    try:
+        return specmod.load(str(p)).sources
+    except Exception:
+        return []
+
+
+def page_spec(rel: str) -> bytes:
+    path = paths.repo_root() / rel
+    if not _inside(paths.repo_root(), path) or not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    try:
+        s = specmod.load(str(path))
+        summary = (f'<p class="note">{_esc(s.name)} &rarr; '
+                   f"<code>{_esc(str(Path(s.output).name))}</code> &middot; "
+                   f"{len(s.sources)} sources, "
+                   f"{sum(1 for q in s.sources if not q.exists())} missing</p>")
+    except Exception as exc:
+        summary = f'<p class="note" style="color:var(--warn)">{_esc(exc)}</p>'
+    return _page(rel, f"""<h1>{_esc(rel)}</h1>{summary}
+<textarea id="spec">{_esc(text)}</textarea>
+<h2>Title block</h2>
+<p class="note">Written into every drawing PDF this build renders. In memory
+only &mdash; the SLDDRW on disk never changes.</p>
+<div class="bar">
+  <label>released by <input id="relby" size="6" maxlength="8" placeholder="initials"></label>
+  <span class="note">required &mdash; goes into RELEASED BY and DRAWN BY</span>
+</div>
+<div class="bar">
+  <label>release date <input id="reldate" type="date" value="{_esc(_today_iso())}"></label>
+  <span class="note">printed as DDMONYYYY. Defaults to today; set it back when
+  re-rendering something released earlier</span>
+</div>
+<div class="bar">
+  <label>watermark <input id="relmark" size="28" placeholder="(none)"></label>
+  <span class="note">blank is what makes a PDF a release. Fill it for a build
+  that is not one &mdash; PRELIMINARY, FOR QUOTE</span>
+</div>
+<div class="bar">
+  <button onclick="save()">save</button>
+  <button class="go" onclick="save(true)">save &amp; compile</button>
+  <span class="note">compile runs SolidWorks and can take hours</span>
+</div>""", crumbs=[("/", paths.label()), (None, Path(rel).parent.name), (None, Path(rel).name)],
+        script="""
+const RB = document.getElementById('relby');
+RB.value = localStorage.getItem('slimpdm-released-by') || '';
+RB.addEventListener('change', () => {
+  RB.value = RB.value.trim().toUpperCase();
+  localStorage.setItem('slimpdm-released-by', RB.value);
+});
+async function save(run){
+  const body = {text: document.getElementById('spec').value, confirm:'yes'};
+  const r = await fetch(location.pathname, {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){ alert(j.error || 'save failed'); return; }
+  if(!run){ alert('saved'); return; }
+  const rb = RB.value.trim().toUpperCase();
+  if(!rb){ alert('initials are required to run a release'); RB.focus(); return; }
+  localStorage.setItem('slimpdm-released-by', rb);
+  const date = document.getElementById('reldate').value;
+  const mark = document.getElementById('relmark').value.trim();
+  const NL = String.fromCharCode(10);
+  act('/api/compile',
+      {spec: location.pathname.replace('/spec/',''), released_by: rb,
+       released_date: date, watermark: mark},
+      'Compile this spec? It runs SolidWorks and can take hours.' + NL + NL
+      + 'Released by ' + rb + ' on ' + date + '.' + NL
+      + (mark ? 'Watermarked "' + mark + '".' : 'No watermark, so these are release PDFs.'));
+}
+""")
+
+
+def page_merge(name: str) -> bytes:
+    d = paths.build_dir() / name
+    if not _inside(paths.build_dir(), d) or not d.is_dir():
+        return None
+    return _page(f"merge {name}", f"""<h1>merge {_esc(name)}</h1>
+<p class="note">The review is on the build's own page &mdash;
+<a href="/browse/{_esc(name)}/">open it</a> and read the <b>Merge</b> tab first.
+This freezes into the vault, which is write-once.</p>
+<div class="bar">
+  <label>patch name <input id="pname" value="{_esc(name)}"></label>
+  <label>note <input id="pnote" size="40" placeholder="what this patch is for"></label>
+</div>
+<div class="bar">
+  <button onclick="go(false)">merge</button>
+  <button class="danger" onclick="go(true)">merge as redline</button>
+</div>
+<p class="note">A redline replaces an already-frozen revision. The one it
+replaces is kept in the patch that introduced it.</p>""",
+        crumbs=[("/", paths.label()), (f"/browse/{name}/", name), (None, "merge")],
+        script="""
+function go(redline){
+  const note = document.getElementById('pnote').value.trim();
+  if(redline && !note){ alert('a redline needs a note saying why'); return; }
+  act('/api/merge', {dir: %s, name: document.getElementById('pname').value,
+                     note: note, redline: redline},
+      (redline ? 'REDLINE merge' : 'Merge') + ' into the vault? This is write-once.');
+}
+""" % json.dumps(name))
+
+
+def page_jobs() -> bytes:
+    rows = "".join(
+        f'<div class="row"><span class="name"><a href="/jobs/{j.id}">#{j.id} {_esc(j.label)}</a></span>'
+        f'<span class="state {j.state}">{j.state}</span>'
+        f'<span class="meta">{_esc(j.started_at or j.queued_at)}</span></div>'
+        for j in jobs.RUNNER.all()
+    ) or '<p class="note">nothing has run yet</p>'
+    return _page("jobs", f"<h1>jobs</h1>{rows}", refresh=5,
+                 crumbs=[("/", paths.label())], jobs_here=True)
+
+
+def _job_output(j) -> str:
+    """
+    Where a finished job's result lives.
+
+    A job page that ends in "done" and stops is a dead end -- the whole reason
+    to run one is what it produced, so link forward to it.
+    """
+    if j.state not in (jobs.DONE, jobs.FAILED):
+        return ""
+    links = []
+    if j.kind == "compile":
+        out = Path(j.detail.get("out", ""))
+        if out.name:
+            # The build, and only the build. A finished compile is not an
+            # invitation to merge: the Merge view is reached from the build's
+            # own page, after reading it, which is the point of having one
+            # place merge is offered from.
+            links.append((f"/browse/{out.name}/", f"the {out.name} build"))
+    elif j.kind == "merge":
+        links.append(("/browse/vault/", "the vault"))
+        links.append(("/browse/vault/patches.html", "its patches"))
+    elif j.kind == "fetch":
+        into = Path(j.detail.get("into", ""))
+        if into.is_dir():
+            links.append((None, f"materialized into {into}"))
+    if not links:
+        return ""
+    body = " &middot; ".join(
+        f'<a href="{u}">{_esc(t)}</a>' if u else f'<span class="note">{_esc(t)}</span>'
+        for u, t in links
+    )
+    return f'<p class="bar">&rarr; {body}</p>'
+
+
+def page_job(jid: int) -> bytes:
+    j = jobs.RUNNER.get(jid)
+    if j is None:
+        return None
+    live = j.state in (jobs.QUEUED, jobs.RUNNING)
+    return _page(
+        f"job {jid}",
+        f"""<p><a href="/jobs">&larr; all jobs</a></p>
+<h1>#{j.id} {_esc(j.label)}</h1>
+<p><span class="state {j.state}">{j.state}</span>
+<span class="note">queued {_esc(j.queued_at)}"""
+        + (f" &middot; finished {_esc(j.finished_at)} &middot; rc={j.rc}" if not live else "")
+        + f"""</span></p>
+{_job_output(j)}
+<pre class="log">{_esc(j.log) or "(no output yet)"}</pre>""",
+        refresh=3 if live else 0,
+        crumbs=[("/", paths.label()), ("/jobs", "jobs"), (None, f"#{j.id}")],
+        jobs_here=True,
+    )
+
+
+# -- request handling ------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "slimpdm"
+
+    def log_message(self, fmt, *args):    # quieter than the default
+        pass
+
+    def _send(self, body: bytes, code: int = 200, ctype: str = "text/html; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code: int = 200):
+        self._send(json.dumps(obj).encode("utf-8"), code, "application/json")
+
+    def _404(self, what="not found"):
+        self._send(_page("404", f"<h1>404</h1><p class='note'>{_esc(what)}</p>",
+                         crumbs=[("/", paths.label()), (None, "not found")]), 404)
+
+    # -- GET ---------------------------------------------------------------
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path)
+        route = urllib.parse.unquote(p.path)
+
+        if route == "/":
+            return self._send(page_index())
+        if route == "/jobs":
+            return self._send(page_jobs())
+        if route.startswith("/jobs/"):
+            try:
+                page = page_job(int(route.split("/")[2]))
+            except (ValueError, IndexError):
+                page = None
+            return self._send(page) if page else self._404("no such job")
+        if route.startswith("/api/jobs"):
+            bits = route.split("/")
+            if len(bits) > 3 and bits[3]:
+                j = jobs.RUNNER.get(int(bits[3]))
+                return self._json(j.as_dict(with_log=True)) if j else self._json(
+                    {"error": "no such job"}, 404)
+            return self._json([j.as_dict() for j in jobs.RUNNER.all()])
+        if route.startswith("/spec/"):
+            page = page_spec(route[len("/spec/"):])
+            return self._send(page) if page else self._404("no such build spec")
+        if route.startswith("/merge/"):
+            page = page_merge(route[len("/merge/"):].strip("/"))
+            return self._send(page) if page else self._404("no such build")
+        if route.startswith("/regen/"):
+            return self._regen(route[len("/regen/"):].strip("/"))
+        if route.startswith("/browse/"):
+            return self._browse(route[len("/browse/"):])
+        return self._404()
+
+    def _regen(self, name: str):
+        """
+        Force a rebuild of the pages. Normally unnecessary -- `_browse`
+        regenerates when the records are newer -- so this is for when you have
+        changed something the staleness check cannot see.
+        """
+        kind = "vault" if name == "vault" else "build"
+        src, _ = _site_dir(kind, name)
+        if src is None:
+            return self._404("nothing to regenerate")
+        api.site(str(src))
+        self.send_response(303)
+        self.send_header("Location", f"/browse/{name}/")
+        self.end_headers()
+
+    def _browse(self, rest: str):
+        """
+        Serve the pages `site` generates. Generated on demand if absent, so the
+        browser view and the `slimpdm site` output stay the same thing.
+        """
+        name, _, tail = rest.partition("/")
+        kind = "vault" if name == "vault" else "build"
+        src, out = _site_dir(kind, name)
+        if src is None or out is None:
+            return self._404("no such build")
+        index = out / "index.html"
+        # Regenerate when the data has moved on, rather than making someone
+        # notice a stale page and press a button. A merge changes what the
+        # vault holds; `--derive-only` adds artifacts to a build; editing
+        # site.py invalidates every page ever written.
+        with _LOCK:
+            if _stale(src, out):
+                api.site(str(src))
+        target = (out / tail) if tail else index
+        if not _inside(out, target):
+            return self._404("outside the served directory")
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.is_file():
+            return self._404(f"no such file: {tail}")
+        ctype, _enc = mimetypes.guess_type(str(target))
+        data = target.read_bytes()
+        if (ctype or "").startswith("text/html"):
+            data = _with_nav(data, name, target, out)
+        self._send(data, 200, ctype or "application/octet-stream")
+
+    # -- POST --------------------------------------------------------------
+    def do_POST(self):
+        p = urllib.parse.urlparse(self.path)
+        route = urllib.parse.unquote(p.path)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except Exception as exc:
+            return self._json({"error": f"bad request: {exc}"}, 400)
+
+        # Server-side confirmation. The page asks too, but a POST that reaches
+        # here without it is refused regardless of what any page did.
+        if body.get("confirm") != "yes":
+            return self._json({"error": "unconfirmed"}, 403)
+
+        if route == "/api/spec":
+            return self._new_spec(body)
+        if route.startswith("/spec/"):
+            return self._save_spec(route[len("/spec/"):], body)
+        if route == "/api/compile":
+            return self._compile(body)
+        if route == "/api/merge":
+            return self._merge(body)
+        if route == "/api/fetch":
+            return self._fetch(body)
+        return self._json({"error": "no such action"}, 404)
+
+    def _new_spec(self, body: dict):
+        """
+        Create a build spec and hand back its path; the page then opens it for
+        editing. Deliberately does NOT compile -- naming a release and running
+        an hour of SolidWorks are separate decisions.
+        """
+        import yaml
+
+        name = (body.get("name") or "").strip()
+        if not name or not SPEC_NAME.match(name):
+            return self._json(
+                {"error": "the name must be letters, digits, dot, dash or "
+                          "underscore -- it becomes both the filename and the "
+                          "release name"}, 400)
+
+        d = (body.get("dir") or "").strip()
+        # Only a directory the front page actually offered. `dir` arrives from
+        # a form field, and joining it unchecked would write a spec anywhere.
+        if d not in {name_ for name_, _ in _cad_dirs()}:
+            return self._json({"error": f"not a CAD directory: {d}"}, 400)
+        parent = paths.repo_root() / d
+
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return self._json({"error": "no spec text"}, 400)
+        try:
+            data = yaml.safe_load(text)
+            if not isinstance(data, dict):
+                raise ValueError("a build spec is a mapping with a `sources:` list")
+            sources = data.get("sources")
+            if isinstance(sources, str):
+                sources = [sources]
+            if not sources or not isinstance(sources, list):
+                raise ValueError("`sources:` must be a non-empty list of CAD files")
+        except Exception as exc:
+            return self._json({"error": f"not valid: {exc}"}, 400)
+
+        # Report the ones that are not there instead of writing a spec that
+        # fails an hour into a compile. Named relative to the spec, per spec.py.
+        missing = [s for s in sources if not (parent / str(s)).exists()]
+        if missing:
+            return self._json(
+                {"error": f"not in {d}/: {', '.join(str(m) for m in missing[:5])}"
+                          + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else "")},
+                400)
+
+        path = parent / f"{name}.build.yaml"
+        if path.exists():
+            return self._json({"error": f"{d}/{path.name} already exists"}, 409)
+
+        # The text as typed, not a re-dump of the parse: comments and ordering
+        # are the author's, and a spec that comes back reformatted the moment
+        # it is created teaches you not to bother writing any.
+        path.write_text(text if text.endswith("\n") else text + "\n",
+                        encoding="utf-8", newline="\n")
+        return self._json({"path": _relspec(path)})
+
+    def _save_spec(self, rel: str, body: dict):
+        path = paths.repo_root() / rel
+        if not _inside(paths.repo_root(), path) or path.suffix.lower() not in (".yaml", ".yml"):
+            return self._json({"error": "not a build spec"}, 400)
+        text = body.get("text")
+        if not isinstance(text, str):
+            return self._json({"error": "no text"}, 400)
+        # Parse BEFORE writing: a spec that will not load is one that cannot be
+        # run, and saving it would leave the tree in that state silently.
+        import yaml
+
+        try:
+            data = yaml.safe_load(text)
+            if not isinstance(data, dict) or not data.get("sources"):
+                raise ValueError("a build spec needs a `sources:` list")
+        except Exception as exc:
+            return self._json({"error": f"not valid: {exc}"}, 400)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        return self._json({"ok": True})
+
+    def _compile(self, body: dict):
+        targets = body.get("targets") or ([body["spec"]] if body.get("spec") else None)
+        if not targets:
+            return self._json({"error": "nothing to compile"}, 400)
+        try:
+            sources, out, s = api.resolve_targets(targets, body.get("out"))
+        except Exception as exc:
+            return self._json({"error": str(exc)}, 400)
+        # Initials go into RELEASED BY on every drawing PDF, so they are a
+        # claim about who released it. Required here, not merely asked for by
+        # the page: a build run from a browser is a release, and an unsigned
+        # one is the thing this field exists to prevent. The CLI can still omit
+        # them, which is how a historical revision is re-rendered.
+        stamp = (body.get("released_by") or "").strip().upper()[:8]
+        if not stamp:
+            return self._json(
+                {"error": "initials are required to run a release. To re-render "
+                          "a historical revision unsigned, use the command line "
+                          "without --released-by."}, 400)
+        # Validated before the job is queued, so a bad date fails in the form
+        # rather than an hour into a compile.
+        try:
+            marks = titleblock.Stamp.build(by=stamp, on=body.get("released_date") or "",
+                                           watermark=body.get("watermark") or "")
+        except ValueError as exc:
+            return self._json({"error": str(exc)}, 400)
+
+        label = f"compile {s.name if s else Path(out).name}"
+        job = jobs.RUNNER.submit(
+            "compile", label,
+            lambda: api.compile(targets=targets, out=body.get("out"),
+                                stamp=marks.by, released_date=marks.on,
+                                watermark=marks.watermark,
+                                recover_released=bool(body.get("recover_released"))),
+            {"targets": targets, "out": str(out), "stamp": marks.describe()},
+        )
+        return self._json({"job": job.id})
+
+    def _merge(self, body: dict):
+        name = body.get("dir") or ""
+        d = paths.build_dir() / name
+        if not _inside(paths.build_dir(), d) or not d.is_dir():
+            return self._json({"error": "no such build"}, 400)
+        redline = bool(body.get("redline"))
+        note = (body.get("note") or "").strip()
+        if redline and not note:
+            return self._json({"error": "a redline needs a note"}, 400)
+        job = jobs.RUNNER.submit(
+            "merge", f"merge {name}" + (" (redline)" if redline else ""),
+            lambda: api.merge(str(d), redline=redline, note=note,
+                              patch_name=body.get("name") or name,
+                              select=body.get("select") or ""),
+            {"dir": name, "redline": redline, "note": note},
+        )
+        return self._json({"job": job.id})
+
+    def _fetch(self, body: dict):
+        target = (body.get("target") or "").strip()
+        if not target:
+            return self._json({"error": "no revision named"}, 400)
+        into = body.get("into") or str(paths.build_dir() / f"fetch-{target}")
+        job = jobs.RUNNER.submit(
+            "fetch", f"fetch {target}",
+            lambda: api.fetch(target, into),
+            {"target": target, "into": into},
+        )
+        return self._json({"job": job.id})
+
+
+def run(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
+        open_browser: bool = True) -> int:
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    url = f"http://{host}:{port}/"
+    print(f"slimpdm server on {url}")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print("  WARNING: bound beyond this machine. Anything that can reach this")
+        print("  port can compile, merge and fetch. There is no authentication.")
+    print("  the CLI is unaffected; this drives the same functions")
+    print("  ctrl-c to stop")
+    if open_browser:
+        # After the socket is listening, so the first request cannot race the
+        # server into existence. In a thread because webbrowser.open blocks on
+        # some Windows setups while it hands off.
+        import threading as _t
+        import webbrowser
+
+        _t.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    finally:
+        httpd.server_close()
+    return 0
