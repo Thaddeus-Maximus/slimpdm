@@ -298,6 +298,11 @@ It exists because one installation serves several trees and every page in every
 one of them otherwise looks identical. Two browser windows open on two projects
 is the normal case.
 
+The **favicon is generated from it** — an `s` in the accent color on a
+background that follows the theme — so the tabs differ too, which is the part
+you actually look at when picking between them. It is a `data:` URI baked into
+each page, so a generated page keeps its icon after being zipped and mailed.
+
 Scope is deliberately tiny and stays that way: an unknown key is **reported**,
 not ignored, so a typo says so. Anything that changes *behavior* belongs on the
 command line or in a build spec, where it is visible when it matters.

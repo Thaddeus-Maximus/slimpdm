@@ -458,6 +458,19 @@ try{ showView(localStorage.getItem('slimpdm-view')||'table'); }catch(e){ showVie
 """
 
 
+def _favicon() -> str:
+    """
+    The tab icon, as a data URI baked into the file.
+
+    Same reasoning as _config_css: a generated page is meant to survive being
+    zipped and mailed, and a link to a server that will not be there is worse
+    than no icon at all.
+    """
+    from . import config
+
+    return config.favicon_link()
+
+
 def _config_css() -> str:
     """
     The project's own accent and color scheme, appended to the base sheet.
@@ -476,7 +489,7 @@ def _page(title: str, body: str, script: str = "") -> str:
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{_esc(title)}</title><style>{CSS}{_config_css()}</style></head><body>
+<title>{_esc(title)}</title>{_favicon()}<style>{CSS}{_config_css()}</style></head><body>
 {body}
 {f'<script>{script}</script>' if script else ''}
 </body></html>

@@ -279,6 +279,13 @@ async function act(url, body, what){
 """
 
 
+def _favicon() -> str:
+    """The tab icon, re-read per request so a config edit shows immediately."""
+    from . import config
+
+    return config.favicon_link(config.load(force=True))
+
+
 def _config_css() -> str:
     """
     The project's colors, re-read on every request.
@@ -298,7 +305,7 @@ def _page(title: str, body: str, script: str = "", refresh: int = 0,
     meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
     return (f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{meta}
-<title>{_esc(title)}</title><style>{CSS}{_config_css()}</style></head><body>
+<title>{_esc(title)}</title>{_favicon()}<style>{CSS}{_config_css()}</style></head><body>
 {nav(crumbs or [(None, paths.label())], jobs_here)}
 {body}
 <script>{CONFIRM_JS}{script}</script></body></html>""").encode("utf-8")

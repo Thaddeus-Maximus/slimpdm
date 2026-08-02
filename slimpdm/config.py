@@ -186,3 +186,88 @@ def css(cfg: Optional[dict] = None) -> str:
     if color:
         parts.append(f":root {{ --accent:{color} !important; }}")
     return "\n".join(parts)
+
+
+# The page background in each scheme, kept in step with the `--bg` the base
+# stylesheet sets. A favicon that does not match the page it labels is worse
+# than none: it reads as a different site's tab.
+BG_LIGHT = "#ffffff"
+BG_DARK = "#15171a"
+DEFAULT_ACCENT = "#0a7"
+
+
+def favicon_svg(cfg: Optional[dict] = None) -> str:
+    """
+    A tab icon in the project's own color: an `s` on a background that follows
+    the theme.
+
+    Generated rather than shipped, because the whole point of the config is
+    that two trees open side by side look different, and a static .ico is the
+    one part of the page that would stay identical -- which is exactly the part
+    you look at when picking between two tabs.
+
+    **The media query lives INSIDE the SVG.** A favicon is not styled by the
+    page that links it; it is rendered on its own, so `prefers-color-scheme`
+    has to be answered by the image. When the config pins a scheme the query is
+    dropped entirely -- a page forced light should not get a dark icon because
+    the operating system is.
+
+    The accent is used exactly as given, as everywhere else. On a dark
+    background a very dark accent will be hard to see; that is the color that
+    was asked for, and quietly brightening it here would be the same mistake
+    `css` used to make.
+    """
+    c = cfg if cfg is not None else load()
+    accent = c.get("color") or DEFAULT_ACCENT
+    scheme = c.get("color-scheme") or "auto"
+
+    # The background is a plain `fill` ATTRIBUTE, and CSS is used only for the
+    # dark override. A presentation attribute loses to a stylesheet rule, so
+    # the media query still wins where it is honored -- but a renderer that
+    # ignores <style> entirely now falls back to the right light background
+    # instead of to black. Measured: PyMuPDF does exactly that, and a favicon
+    # renderer that behaves the same way would have shipped a black square.
+    if scheme == "dark":
+        bg, style = BG_DARK, ""
+    elif scheme == "light":
+        bg, style = BG_LIGHT, ""
+    else:
+        bg = BG_LIGHT
+        style = f"@media(prefers-color-scheme:dark){{.bg{{fill:{BG_DARK}}}}}"
+
+    # Positioned on the BASELINE, not with `dominant-baseline`. Support for
+    # that property in the renderers that draw favicons is inconsistent, and
+    # the failure is silent -- the glyph just sits somewhere else. An `s` is an
+    # x-height glyph, so centering it means putting the baseline half an
+    # x-height below the middle: 16 + (0.52em * 24)/2 is about 22.3.
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+        + (f"<style>{style}</style>" if style else "")
+        + f'<rect class="bg" width="32" height="32" rx="7" fill="{bg}"/>'
+        + f'<text x="16" y="22.3" text-anchor="middle" fill="{accent}" '
+        + 'font-family="ui-monospace,SFMono-Regular,Menlo,monospace" '
+        + 'font-size="24" font-weight="700">s</text>'
+        + "</svg>"
+    )
+
+
+def favicon_href(cfg: Optional[dict] = None) -> str:
+    """
+    The SVG as a `data:` URI, ready for `<link rel="icon">`.
+
+    A data URI rather than a served route because the generated pages have to
+    survive being zipped and mailed -- a `/favicon.svg` link would be dead
+    everywhere except this server, which is the same reason the merge and fetch
+    actions are markers rather than links.
+
+    URL-encoded, not base64: it stays legible in View Source, and it is
+    shorter. `#` MUST be escaped -- unescaped it starts a fragment and the
+    browser silently fetches an icon with no colors in it at all.
+    """
+    from urllib.parse import quote
+
+    return "data:image/svg+xml," + quote(favicon_svg(cfg), safe="/:=,")
+
+
+def favicon_link(cfg: Optional[dict] = None) -> str:
+    return f'<link rel="icon" type="image/svg+xml" href="{favicon_href(cfg)}">'
