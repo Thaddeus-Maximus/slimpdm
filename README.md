@@ -1,6 +1,18 @@
 # slimpdm
 
-"PDM that actually makes life easier"
+suckless pdm
+
+because i'm not paying four figures for something that crashes, makes life harder, i have to maintain, yet still dont own. unreal.
+
+## Philosophy
+- user interfaces should make things easier, but not obscured.
+- file systems are great for debugging what the heck is going wrong and generally grabbing outputs. wow, you still have an entire operating system, I don't need to supplant it!?
+- plain text is awesome. YAML is awesome. It allows for rapid editing any hooking up external tools.
+- open source is awesome, because you can add stuff you need to it
+- being outside of the CAD system is awesome, because you can be CAD-agnostic (this was designed with SOLIDWORKS in mind, and KiCAD behind that, but you could make it work with about any CAD system)
+- we need to have files for vendors so generating STEP, PDF, and DXF files is a huge win.
+- filesystems are cheap so make a vault for every project. just `cd D:/directory && slimpdm server` and bam, you're doing PDM in that directory.
+
 
 ## Workflow
 - the `vault` stores `patch`es. a `patch` has `revisions` of a `part`.
@@ -9,27 +21,28 @@
 - after making a `build` it gets `compare`d and then `merge`d into the `vault` as a `patch`.
 - to top it all off, a `purchased part` can be gotten from a `vendor` with a particular `price structure` (`price` at different `quantity`). we store such information in `.json` files in the `vendors/` folder
 
-## Philosophy
-- user interfaces should make things easier, but not obscured.
-- file systems are great for debugging what the heck is going wrong and generally grabbing outputs
-- plain text is awesome. YAML is awesome.
+## Problems
+- whenever you save a document in SOLIDWORKS it updates the timestamp or some hash or something in the doc and so it says it's "changed" in the binary even though nothing actually changed. so unless we do some fun read-only locking, you need to actually keep track of what parts you updated.
+- you have to actually use the property fields you set up in SOLIDWORKS and adhere to templates and stuff.
+- theres more footguns littered in here I'm sure
 
-
-File-based PDM. What the system is: [`docs/DESIGN.md`](docs/DESIGN.md). Why it
-is that, with the measurements and an appendix of abandoned decisions:
-[`docs/DECISIONS.md`](docs/DECISIONS.md).
+More fun technical details (mostly LLM generated) in:
+- [`docs/DESIGN.md`](docs/DESIGN.md). Why it
+- [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 **One installation, any number of trees.** slimpdm is installed once and run
 against the directory you are standing in:
 
 ```bash
-cd /d/sc/hardware   && slimpdm server
-cd /d/thf/thf-ssact && slimpdm server
+cd /d/my/favorite/directory  && slimpdm server
 ```
 
-The project root is the nearest directory at or above the working directory
-holding a `vault/`, `cad/` or `build/`, so running from `cad/` works too. No
-environment variables, no config file.
+**The project root is the working directory itself** — its `cad/`, `build/`,
+`vault/` and `vendors/` are what every command reads and writes. Not the nearest
+ancestor holding one of those: that would make the answer depend on what happens
+to exist above you, so the same command from two places could disagree about
+which project it is in. `cd` is the whole interface. No environment variables,
+no config file.
 
 **SOLIDWORKS is the source of truth.** The `.SLDPRT`/`.SLDASM` holds the metadata, the BOM
 and the revision; the JSON is an index, derived and regenerable from CAD at any time. If

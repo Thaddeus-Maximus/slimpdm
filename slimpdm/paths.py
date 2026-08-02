@@ -12,43 +12,28 @@ package lived inside the one repo it served and walked up four parents to find
 it -- and that is exactly the assumption that made the tool unusable anywhere
 else. Installed standalone, `parents[3]` points into site-packages.
 
-No environment variables, no config file. A marker directory is searched for
-upward from the working directory so that running from `cad/` still works, and
-the answer is cached: a long-running server must not change its mind about
-where the vault is because something left the process in another directory.
+The root is **the working directory itself**. Not the nearest ancestor holding
+a `vault/`, which is what this used to do: that made the answer depend on what
+happened to exist above you, so the same command run from two places could
+disagree about which project it was in and neither invocation showed why. `cd`
+is the whole interface, and it should mean what it says.
+
+No environment variables, no config file. The answer is cached: a long-running
+server must not change its mind about where the vault is because something left
+the process in another directory.
 """
 
 from pathlib import Path
 from typing import Optional
 
-# Any one of these makes a directory the project root. `vault` first because it
-# is the thing that cannot be recreated: a tree holding one is the project,
-# whatever else it is missing.
-MARKERS = ("vault", "cad", "build")
-
 _root: Optional[Path] = None
 
 
-def find_root(start: Optional[Path] = None) -> Path:
-    """
-    The nearest directory at or above `start` holding a marker, else `start`.
-
-    Falling back to the working directory rather than raising is deliberate:
-    the first run in a new tree has no vault, no cad and no build, and it
-    should work where you are standing rather than refuse to start.
-    """
-    here = (start or Path.cwd()).resolve()
-    for d in (here, *here.parents):
-        if any((d / m).is_dir() for m in MARKERS):
-            return d
-    return here
-
-
 def repo_root() -> Path:
-    """The project root, resolved once per process."""
+    """The working directory, resolved once per process."""
     global _root
     if _root is None:
-        _root = find_root()
+        _root = Path.cwd().resolve()
     return _root
 
 
