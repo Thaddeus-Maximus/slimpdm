@@ -56,6 +56,7 @@ VERSIONED = re.compile(r"^(?P<pn>.+)\.V(?P<rev>\d+)$", re.IGNORECASE)
 # copy on disk simply has one fewer button.
 FETCH_SLOT = '<span class="fetch-slot" data-patch="%s"></span>'
 COST_SLOT = '<span class="cost-slot" data-pn="%s"></span>'
+OPEN_SLOT = '<span class="open-slot" data-source="%s" data-drawing="%s"></span>'
 
 
 
@@ -209,6 +210,31 @@ def _file_cells(rec: dict, base: Path, page: Path, prefix: str = "") -> str:
     return "".join(out)
 
 
+def _open_slot(rec: dict) -> str:
+    """
+    The marker for "open the file this record came from", filled by the server.
+
+    It names the WORKING file, never the copy beside this page. A page shows a
+    staged or a frozen revision, and neither is the file you edit -- the
+    staging copy is overwritten by the next compile and the vault's is
+    write-once. Where that working file is today is the server's question to
+    answer, not this page's: pages outlive the tree they were generated from,
+    and one opened from disk has nobody to ask, so there the marker stays a
+    marker and the page simply has one fewer action.
+
+    Nothing is emitted for a source no application opens -- a KiCAD part's
+    source is a zip -- so the offer appears only where it means something.
+    """
+    from . import api
+
+    src = rec.get("source") or ""
+    if Path(src).suffix.lower() not in api.OPENABLE:
+        return ""
+    drw = next((f.get("name") for f in rec.get("files") or []
+                if f.get("role") == "slddrw"), "")
+    return OPEN_SLOT % (_esc(src), _esc(drw or ""))
+
+
 def _pick(rec: dict, base: Path, role: str):
     for f in rec.get("files", []):
         if f.get("role") == role:
@@ -349,6 +375,21 @@ p.note, p.hint { margin:.2rem 0 .8rem; max-width:70ch; }
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #pdmnav a.busy { font-weight:700; opacity:1; }
 #pdmnav a.busy::before { content:"CF"; margin-right:.35rem; }
+/* The "which one did you mean" picker. Styled HERE and not in server.py's
+   sheet, even though only the server ever opens it: it appears on a GENERATED
+   page, and a generated page carries this stylesheet and no other. Put in the
+   server's and it would render as an unstyled white box on every part page. */
+dialog.pick-open { background:var(--bg); color:var(--fg); border:1px solid var(--line);
+  border-radius:8px; padding:1rem 1.2rem; max-width:min(92vw,660px); }
+dialog.pick-open::backdrop { background:rgba(0,0,0,.5); }
+dialog.pick-open p { margin:0 0 .6rem; font-size:.9rem; }
+dialog.pick-open form { display:flex; flex-direction:column; gap:.35rem; }
+dialog.pick-open button { font:inherit; font-size:.85rem; text-align:left;
+  padding:.4rem .7rem; cursor:pointer; background:var(--card); color:var(--fg);
+  border:1px solid var(--line); border-radius:5px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+dialog.pick-open button:hover, dialog.pick-open button:focus {
+  border-color:var(--accent); color:var(--accent); outline:none; }
 a.runmerge { display:inline-block; margin:.5rem 0; padding:.35rem .9rem;
   border:1px solid var(--accent); border-radius:5px; color:var(--accent);
   text-decoration:none; font-size:.85rem; }
@@ -710,6 +751,7 @@ def render_release_part(rec, recs, d, page, thumb, base, prev=None, next_=None) 
 {_flip(prev, next_)}
 <h1>{_esc(pn)} {flag}</h1>
 <p class="sub">{_esc(rec.get("description") or "")}</p>
+{_open_slot(rec)}
 <div class="two">
   <div>{hero}<table class="kv">{_meta_rows(rec)}</table><p class="links">{links}</p></div>
   <div>{pdf_html}{kids_html}{used_html}</div>
@@ -1149,6 +1191,7 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
 {_flip(prev, next_)}
 <h1>{_esc(pn)}</h1>
 <p class="sub">{_esc(revs[0].get("description") or "")} &middot; {len(revs)} revision(s)</p>
+{_open_slot(revs[0])}
 {rollup_html}
 {used_html}
 <h2>History</h2>

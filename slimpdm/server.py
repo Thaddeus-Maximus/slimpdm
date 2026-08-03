@@ -53,7 +53,7 @@ SPEC_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # the only required one, and an empty textarea makes you go and look up what a
 # build spec is shaped like.
 NEW_SPEC_YAML = """sources:
-  - SC-A013.SLDASM
+  - <put your sources here>
 """
 
 
@@ -84,6 +84,171 @@ def _site_dir(kind: str, name: str):
 
 
 MERGE_SLOT = '<div id="merge-run"></div>'
+
+# ctrl-O opens the model, ctrl-shift-O the drawing, on any part page the server
+# is serving. Injected with the bar it belongs to (see `_open_bar`), so a page
+# opened from disk carries neither the buttons nor the keys.
+#
+# The filenames stay in the DOM and are read back with `dataset`: they are
+# already escaped once for the attribute, and putting them through a JS string
+# literal as well is the kind of double-escaping that breaks on exactly one
+# part in a hundred and seventy.
+OPEN_JS = r"""
+(function(){
+  var dlg = document.getElementById('openpick'), pending = '';
+  function say(t){ var s = document.getElementById('open-said'); if(s) s.textContent = t; }
+  // Not `open`: that is window.open, and a later edit calling it by habit
+  // would silently get this instead.
+  function request(name, choose){
+    pending = name;
+    say('opening ' + name + '…');
+    fetch('/api/open', {method:'POST', headers:{'Content-Type':'application/json'},
+                        body: JSON.stringify({name: name, choose: choose || '',
+                                              confirm: 'yes'})})
+      .then(function(r){ return r.json().then(function(j){ return {ok:r.ok, j:j}; }); })
+      .then(function(x){
+        // A list of candidates is an ANSWER, not a failure -- ask, do not
+        // report. Checked before r.ok, because 300 is not ok.
+        if(x.j && x.j.choose && x.j.choose.length){ ask(name, x.j.choose); return; }
+        say(x.ok ? ('opening ' + x.j.opened + ' — SolidWorks may take a minute')
+                 : (x.j.error || 'could not open it'));
+      })
+      .catch(function(e){ say(String(e)); });
+  }
+  function ask(name, rows){
+    if(!dlg || !dlg.showModal){    // no <dialog>: the message still says it all
+      say(rows.length + ' files are called ' + name + ': '
+          + rows.map(function(r){ return r.path; }).join(', '));
+      return;
+    }
+    var f = document.createElement('form');
+    f.method = 'dialog';
+    var h = document.createElement('p');
+    h.textContent = rows.length + ' files are called ' + name + '. Which one?';
+    f.appendChild(h);
+    rows.forEach(function(r, i){
+      var b = document.createElement('button');
+      b.type = 'submit';
+      b.value = r.path;            // what comes back as returnValue
+      b.textContent = (i + 1) + ' · ' + r.path + ' · ' + r.when + ' · ' + r.size
+                      + (r.newest ? ' · newest' : '');
+      if(r.newest) b.autofocus = true;   // so Enter takes the one last edited
+      f.appendChild(b);
+    });
+    var n = document.createElement('p');
+    n.className = 'note';
+    n.textContent = 'A part number names a file, not which generation of it. '
+                  + 'Press its number, or escape to open nothing.';
+    f.appendChild(n);
+    dlg.innerHTML = '';
+    dlg.appendChild(f);
+    dlg.returnValue = '';
+    dlg.showModal();
+  }
+  if(dlg){
+    // Bound once, to the element rather than to its contents, which are
+    // rebuilt on every ask.
+    dlg.addEventListener('close', function(){
+      if(dlg.returnValue) request(pending, dlg.returnValue);
+      else say('nothing opened');
+    });
+    dlg.addEventListener('keydown', function(e){
+      if(e.key < '1' || e.key > '9') return;
+      var b = dlg.querySelectorAll('button')[Number(e.key) - 1];
+      if(b){ e.preventDefault(); b.click(); }
+    });
+  }
+  function fire(role){
+    var a = document.querySelector('#openbar [data-open][data-role="' + role + '"]');
+    if(!a){ say('this part has no ' + role + ' to open'); return; }
+    request(a.dataset.name, '');
+  }
+  document.querySelectorAll('#openbar [data-open]').forEach(function(a){
+    a.addEventListener('click', function(e){ e.preventDefault(); fire(a.dataset.role); });
+  });
+  addEventListener('keydown', function(e){
+    if(!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    if((e.key || '').toLowerCase() !== 'o') return;
+    var t = e.target;
+    if(t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    if(dlg && dlg.open) return;   // it is already asking you which one
+    e.preventDefault();          // ctrl-O is the browser's own Open File
+    fire(e.shiftKey ? 'drawing' : 'source');
+  }, true);
+})();
+"""
+
+
+def _candidates(found: list) -> list:
+    """
+    What the picker shows: each file, when it was last written, how big it is,
+    and which one is the most recent.
+
+    The order is by PATH and stays that way, so the number beside a choice
+    means the same file every time you are asked. What moves is which row is
+    marked newest -- and that row takes the focus, so Enter opens the one most
+    recently edited without the numbering having to shuffle to say so.
+    Ordering by time would have made "2" a different file depending on what
+    you last saved, which is the worst possible property for a list you pick
+    from by touch.
+
+    A date and a size because that is what tells two generations apart. The
+    paths differ by one directory name, and `cad-v5` against `cad` says which
+    is which only if you already knew.
+    """
+    from datetime import datetime
+
+    rows = []
+    for p in found:
+        try:
+            st = p.stat()
+            when = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d")
+            size = f"{st.st_size / 1e6:.1f} MB" if st.st_size >= 1e5 else f"{st.st_size} B"
+            stamp = st.st_mtime
+        except OSError:
+            when, size, stamp = "?", "?", 0.0
+        rows.append({"path": api.rel(p), "when": when, "size": size, "_t": stamp})
+    newest = max((r["_t"] for r in rows), default=0.0)
+    for r in rows:
+        r["newest"] = r.pop("_t") == newest and newest > 0
+    return rows
+
+
+def _open_bar(source: str, drawing: str) -> str:
+    """
+    The "open the working copy" strip, and the keys that do the same.
+
+    Both halves are the server's to add: the page names the files, this decides
+    what can be done about them. `source` and `drawing` arrive already escaped
+    -- they are read back out of the generated page -- so they go into the
+    attributes and the labels as they are.
+
+    A part with no drawing gets the fact said rather than a button that fails:
+    most purchased parts have no SLDDRW at all, and a dead control on two
+    thirds of the pages teaches you to stop pressing it.
+    """
+    def act(role, name, keys, what):
+        if not name:
+            return f'<span class="note">no {what}</span>'
+        return (f'<a class="runmerge" href="#" data-open data-role="{role}" '
+                f'data-name="{name}">{what} {name}</a> {keys}')
+
+    return (
+        '<div class="bar" id="openbar">'
+        + act("source", source, "<kbd>ctrl</kbd>+<kbd>O</kbd>", "open")
+        + act("drawing", drawing,
+              "<kbd>ctrl</kbd>+<kbd>shift</kbd>+<kbd>O</kbd>", "drawing")
+        + '<span class="note">the editable file in the working set, wherever it '
+          "lives &mdash; not the copy beside this page, which is staged or "
+          "frozen and is not what you edit</span>"
+        '<div id="open-said" class="note"></div></div>'
+        # Empty until something is ambiguous. A <dialog> rather than a div,
+        # for escape-to-cancel and a focus trap that a hand-rolled panel gets
+        # wrong -- and `method="dialog"` means each choice reports itself as
+        # the return value with no click plumbing at all.
+        '<dialog id="openpick" class="pick-open"></dialog>'
+        f"<script>{OPEN_JS}</script>"
+    )
 
 # The header, defined once and used by BOTH the server's own pages and the
 # generated ones it serves. Two headers that drift is how "which page am I on"
@@ -221,6 +386,16 @@ def _with_nav(data: bytes, name: str, target: Path, out: Path) -> bytes:
                 "and all its priors, de-versioned so SolidWorks can open them, into "
                 f"<code>tmp/{m.group(1)}</code></span></div>"
             ),
+            text,
+        )
+
+    # Every part page offers to open the document it describes. Same contract
+    # again: the page marks the spot and names the files, the server is what
+    # can actually do something about them.
+    if 'class="open-slot"' in text:
+        text = re.sub(
+            r'<span class="open-slot" data-source="([^"]*)" data-drawing="([^"]*)"></span>',
+            lambda m: _open_bar(m.group(1), m.group(2)),
             text,
         )
 
@@ -370,7 +545,7 @@ def page_index() -> bytes:
 
     return _page(prompt(), crumbs=[(None, paths.label())],
                  body=f"""<h1 class="prompt"><span class="cwd">{_esc(paths.label())}</span>
-<span class="sigil">~$</span> slimpdm server</h1>{cfgbad}{banner}
+<span class="sigil">&gt;</span> slimpdm server</h1>{cfgbad}{banner}
 <h2>Vault</h2>{vault_row}
 <h2>Builds</h2>{builds}
 <h2>Build specs</h2>{specs}
@@ -383,14 +558,9 @@ def page_index() -> bytes:
 </div>
 <textarea id="ns-yaml" spellcheck="false">{_esc(NEW_SPEC_YAML)}</textarea>
 <div class="bar">
-  <button class="go" onclick="createSpec()">create</button>
-  <span class="note">paths are relative to the spec, so a bare filename means
-  the directory it sits in. Creates the file and opens it &mdash; it does not
-  compile</span>
+  <button class="go" onclick="createSpec()">create &amp; open</button>
 </div>
-</details>
-<p class="note">Everything here runs the same functions <code>slimpdm</code> runs.
-The command line is unchanged.</p>""", script="""
+</details>""", script="""
 const N = document.getElementById('ns-name'), D = document.getElementById('ns-dir');
 function slug(){ return (N.value.trim() || 'NAME').replace(/[^A-Za-z0-9._-]/g,'-'); }
 function echo(){
@@ -414,8 +584,8 @@ async function createSpec(){
 
 
 def prompt() -> str:
-    """`D:/SC/hardware ~$ slimpdm server` -- what the front page calls itself."""
-    return f"{paths.label()} ~$ slimpdm server"
+    """`D:/SC/hardware > slimpdm server` -- what the front page calls itself."""
+    return f"{paths.label()} > slimpdm server"
 
 
 def _cad_dirs() -> list:
@@ -437,7 +607,7 @@ def _cad_dirs() -> list:
         if not q.is_dir():
             continue
         rel = q.relative_to(root)
-        if any(part in api.NOT_SPEC_DIRS or part.startswith(".") for part in rel.parts):
+        if any(part in api.OUTPUT_DIRS or part.startswith(".") for part in rel.parts):
             continue
         n = sum(1 for f in q.iterdir()
                 if f.is_file() and f.suffix.upper() in (".SLDASM", ".SLDPRT"))
@@ -941,7 +1111,50 @@ class Handler(BaseHTTPRequestHandler):
             return self._fetch(body)
         if route == "/api/fetch-patch":
             return self._fetch_patch(body)
+        if route == "/api/open":
+            return self._open(body)
         return self._json({"error": "no such action"}, 404)
+
+    def _open(self, body: dict):
+        """
+        Open a document's working copy in whatever the shell opens it with.
+
+        **Not queued.** A key that takes effect when the compile ahead of it
+        finishes is not a key, it is a surprise three hours later. So it runs
+        now or not at all -- and while the worker holds SolidWorks it is not
+        at all: there is one seat, and a document opened behind a running
+        compile resolves references for it, which is the wrong-geometry hazard
+        the queue exists to prevent (design doc 5.1).
+
+        It is also the one action here that writes nothing. The confirmation
+        token is still required, because `do_POST` requires it of everything
+        and an exception is how that stops being true; the browser does not
+        also stop and ask, because a hotkey that opens a modal every time is a
+        hotkey nobody presses twice.
+        """
+        running = jobs.RUNNER.busy()
+        if running:
+            return self._json(
+                {"error": f"#{running.id} {running.label} has SolidWorks. Opening a "
+                          "document now would change what that build resolves."}, 409)
+        try:
+            target = api.open_working(body.get("name") or "",
+                                      choose=body.get("choose") or "")
+        except api.Ambiguous as exc:
+            # 300, and a list -- not an error. Two generations holding one
+            # filename is the ordinary state of a tree that has shipped, so
+            # the answer is a question. Caught before `Refused`, which it
+            # subclasses.
+            return self._json({"error": str(exc), "name": exc.name,
+                               "choose": _candidates(exc.candidates)}, 300)
+        except api.Refused as exc:
+            return self._json({"error": str(exc)}, 400)
+        except OSError as exc:
+            # No association for .SLDPRT, or the file went away between the
+            # search and the open. Either way it is the shell's answer, and
+            # saying it beats "failed".
+            return self._json({"error": str(exc)}, 500)
+        return self._json({"opened": api.rel(target)})
 
     def _new_spec(self, body: dict):
         """

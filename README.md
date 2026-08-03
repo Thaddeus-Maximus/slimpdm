@@ -344,6 +344,32 @@ stamped onto every drawing.
 A finished compile links to its build and not to merge; the Merge view is reached from the
 build's own page, after reading it.
 
+**A part page opens the file it describes.** <kbd>ctrl-O</kbd> opens the model,
+<kbd>ctrl-shift-O</kbd> the drawing. What opens is the **editable** copy in the
+working set, found by filename wherever it lives — not the copy sitting beside
+the page, which is staged or frozen and is not what you edit.
+
+**Two files of that name asks which one**, in a dialog listing each with its
+date and size. A record names a file, not which generation of it, and two
+generations each holding `SC-0250.SLDPRT` is the ordinary state of a tree that
+has shipped once — so this is a question, not an error, and refusing it was
+just making you go and find the file yourself. Press a number, or <kbd>esc</kbd>
+to open nothing. The rows are ordered by path and stay put, so a number means
+the same file every time you are asked; the **most recently edited** one is
+what <kbd>enter</kbd> takes, which is the one you usually want and the one that
+moves. Picking is a selection among what the search found, never a path handed
+to the server, so nothing outside the working set is reachable through it.
+
+It is the shell association — what a double-click does — rather than COM. The
+batch session closes what it opened, suppresses dialogs and turns
+external-reference loading off, all of which are right for a compile and wrong
+for a person about to edit; and the association lands in the SolidWorks that is
+already running, which is the one you are looking at. It is refused while a
+compile holds that seat, because a document opened behind a running build
+resolves references for it. Only the server offers it: a generated page mailed
+to a vendor has no working set to open, so there the page simply has one fewer
+action.
+
 ## Before you commit
 
 ```bash
@@ -445,9 +471,10 @@ a 2 lb steel bracket is 2.5 mm long.
 - [x] weight viewer breakdown
 - [x] vendor data — `vendors/*.yaml`, price breaks, MOQ, cheapest-by-total, assembly cost at any build quantity
 - [x] Redlines are no longer a gate. `--redline` waived the *whole* review gate, not just "a frozen revision exists and differs"; the warning is now purely front-end.
-
-### next
-
+- [x] hotkey in the part view to open the base file (e.g. the one in cad/ ) in SOLIDWORKS. ctrl-o to open sldprt/asm, ctrl-shift-o to open slddrw. It is possible: the shell association, not COM, and only from the server — the page names the files and the server finds the working copy. Several files of that name put up a picker rather than refusing.
+- [x] pull data from sc-inventree.thadhughes.xyz to populate /d/SC/hardware with vendor data, and give diffs on any properties (this is a one-off task, not something we'd ever do again). Run 2026-08-03: 18 vendor files, 98 priced parts, and a 52-part property report. `/d/SC/hardware/scripts/inventree-pull.py` reads `INVENTREE_URL` / `INVENTREE_TOKEN` from the environment and is deliberately NOT a slimpdm verb — nothing here should know InvenTree existed. It writes `vendors/*.yaml` (one file per vendor and currency, never over a file it did not write) and *reports* property differences against the vault rather than applying them, because the vault is write-once and the fix belongs in SolidWorks.
+    - [x] **A price break is quoted in the supplier's units.** McMaster's `qty: 1, price: 13.57` is a box of 100, so quantities multiply by `pack_quantity` and prices divide by it. Copied across unchanged it said a screw costs 13.57. Measured, not assumed: every pack SKU in the catalog carries one break between 12 and 14, while the SKUs with no pack quantity in the same file carry ordinary per-piece prices.
+    - [x] The pull reads `vendors/` back through slimpdm's own loader afterwards and names every part offered by two files, because `cost` takes the cheapest total and a leftover file wins silently. It caught the shipped example files pricing SC-0303 at 1.26 against the real 13.57; they were illustrative by their own admission and are gone.
 - [x] respect a slimpdm.config.json file in the root dir with these properties: `color` (accent, `#` optional) and `color-scheme` (light/dark/auto). `.yaml` accepted too. Editing it invalidates the generated pages, which bake it in.
 - [x] writing patches out is now a **snapshot**: that patch and all priors, de-versioned to the original filenames so SolidWorks can open them, newest revision of each part only, with a checkbox to also write superseded ones into `superseded/`.
 - [x] build specs are found anywhere in the project, by content (`sources:`), not in a hardcoded list of folders.
@@ -456,7 +483,7 @@ a 2 lb steel bracket is 2.5 mm long.
 ### pause
 
 - [ ] Vendor data is one round of design, not a finished system. No on-hand stock, no reservations, no currency conversion (a mixed-currency total refuses to label itself rather than adding dollars to euros), no quote expiry, no "who did we actually buy from last time".
-- [ ] `cost` prices leaves only, so a subassembly you *buy* is priced correctly only because it has no BOM in the index. If a bought subassembly ever gets one, it will be priced as though it were made.
+- [ ] `cost` prices leaves only, so a subassembly you *buy* is priced correctly only because it has no BOM in the index. If a bought subassembly ever gets one, it will be priced as though it were made. WHAT NEEDS TO HAPPEN: if cost is not given, (or is given as a string like "unorderable" or "assembly") compute it from children. but if cost for a subassembly is given, then that overrides.
 - [ ] KiCAD is a zip and nothing more — no netlist parsing, no BOM extraction, so a board contributes no line items to the cost of the assembly holding it.
 - [ ] Job history is per-process; restarting the server loses it.
 - [ ] `fetch --open` verification reads `IComponent2::GetPathName`, which returns the *stored* reference rather than where a document loaded from, so it cannot tell a real containment failure from a stale path.

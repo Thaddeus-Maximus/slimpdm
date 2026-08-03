@@ -17,6 +17,7 @@ given it: 0 fine, 1 finished with problems, 2 refused to start.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -240,6 +241,121 @@ def site(directory: str, out: Optional[str] = None, thumb: int = 400,
     return sitemod.run(directory, out=out, thumb=thumb, open_browser=open_browser)
 
 
+# -- opening the working copy ----------------------------------------------
+
+# Extensions a front end may ask to open. This hands a path to whatever the
+# shell has registered for it, so it is a whitelist and not a filter: the tree
+# also holds YAML, zips and PDFs, and "open anything in the project" is a far
+# larger thing to offer than "open the CAD this record came from".
+OPENABLE = {".sldprt", ".sldasm", ".slddrw"}
+
+
+class Ambiguous(Refused):
+    """
+    That filename names more than one file in the working set.
+
+    A `Refused` that carries the candidates, because this one is a QUESTION
+    rather than a failure: two generations each holding `SC-0250.SLDPRT` is
+    the ordinary shape of a tree that has shipped once, and a front end with a
+    screen should ask rather than report. The message is still a complete
+    answer on its own, for a caller that has nowhere to ask.
+    """
+
+    def __init__(self, name: str, candidates: list):
+        self.name = name
+        self.candidates = list(candidates)
+        where = ", ".join(rel(p) for p in self.candidates)
+        super().__init__(f"{len(self.candidates)} files called {name}: {where}. "
+                         "Say which one; a record names a file, not which "
+                         "generation of it")
+
+
+def rel(p: Path) -> str:
+    """A path as the project names it, for anything a person reads."""
+    try:
+        return p.relative_to(paths.repo_root()).as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def working_copies(name: str) -> list:
+    """
+    Every file in the working tree called `name`, wherever it lives.
+
+    A record names its source by FILENAME -- `HHCS.SLDPRT`, not a path --
+    because one file backs several part numbers and the vault stores it under
+    none of its own names. Which directory holds the CAD is the project's
+    business and changes as generations come and go, the same reason build
+    specs are found by content rather than in a list of blessed folders, so
+    this searches everything except the tool's own output.
+
+    Skipping `build/` and `vault/` is the point rather than an optimization.
+    Both hold a copy of this exact filename, and an editor pointed at either
+    one is an afternoon of work that nothing will ever compile: the staging
+    copy is overwritten by the next compile, and the vault's is write-once.
+    """
+    root = paths.repo_root()
+    want = name.casefold()
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if d not in OUTPUT_DIRS and not d.startswith(".")]
+        for f in filenames:
+            if f.casefold() == want:
+                out.append(Path(dirpath) / f)
+    return sorted(out)
+
+
+def open_working(name: str, choose: str = "") -> Path:
+    """
+    Open the editable copy of a document in whatever opens it, and say which.
+
+    Deliberately the shell association -- what a double-click does -- and not
+    COM. `solidworks.SolidWorks` is a batch session: it closes what it opened,
+    suppresses dialogs, and turns external-reference loading off for the
+    duration. Every one of those is right for a compile and wrong for a person
+    about to edit the file, and the session ending would take their document
+    with it. The association also lands in the seat that is already running,
+    which is the one they are looking at.
+
+    Two files of that name raises `Ambiguous`, which carries them. It is never
+    guessed: picking one means opening the wrong generation, and the whole
+    point of a key on the part page is that you get the file you are reading
+    about. `choose` answers it, and is checked AGAINST THE SEARCH RESULT
+    rather than joined onto the root -- the only paths this can ever open are
+    ones it found itself, so a `choose` from a form is a selection and not an
+    instruction.
+    """
+    name = (name or "").strip()
+    if not name or Path(name).name != name:
+        raise Refused("a filename is what a record carries, not a path")
+    if Path(name).suffix.lower() not in OPENABLE:
+        raise Refused(f"{name}: only {', '.join(sorted(OPENABLE))} are opened this "
+                      "way -- everything else in the tree is data, not a document")
+    found = working_copies(name)
+    if not found:
+        raise Refused(
+            f"no {name} in the working set of {paths.label()}. This opens the file "
+            "you edit; the vault's copy is frozen, and named after the revision "
+            "rather than after the document")
+    choose = (choose or "").strip().replace("\\", "/")
+    if choose:
+        target = next((p for p in found if rel(p) == choose), None)
+        if target is None:
+            raise Refused(f"{choose} is not one of the files called {name}. It may "
+                          "have been renamed since you were asked")
+    elif len(found) > 1:
+        raise Ambiguous(name, found)
+    else:
+        target = found[0]
+    # os.startfile is Windows-only and absent elsewhere -- so is SolidWorks.
+    starter = getattr(os, "startfile", None)
+    if starter is None:
+        raise Refused("opening a document in its application needs Windows")
+    starter(str(target))
+    return target
+
+
 # -- discovery, for a UI that has to offer choices --------------------------
 
 def builds() -> list:
@@ -260,8 +376,10 @@ def builds() -> list:
 
 # Directories that hold the tool's OWN output. A staging directory is full of
 # `<pn>.yaml` records and `EXPORT.yaml`, and walking into it would list a
-# hundred and seventy files that are not build specs.
-NOT_SPEC_DIRS = {"build", "vault", "tmp", "vendors", "__pycache__", ".git"}
+# hundred and seventy files that are not build specs. The same set is what
+# separates the working copy of a document from the staged and frozen ones --
+# every walk over "the project's own files" skips exactly these.
+OUTPUT_DIRS = {"build", "vault", "tmp", "vendors", "__pycache__", ".git"}
 NOT_SPEC_NAMES = {"export.yaml", "patch.yaml", "manifest.yaml",
                   "derive-manifest.yaml", "slimpdm.config.yaml",
                   "slimpdm.config.yml", "slimpdm.yaml"}
@@ -298,14 +416,14 @@ def specs() -> list:
     and go; a front end that only shows specs from the two names someone
     hardcoded is a front end that quietly hides your work.
 
-    The tool's own output directories are skipped -- see NOT_SPEC_DIRS -- and
+    The tool's own output directories are skipped -- see OUTPUT_DIRS -- and
     everything else is decided by reading the file.
     """
     root = paths.repo_root()
     out = []
     for p in root.rglob("*.y*ml"):
         rel = p.relative_to(root)
-        if any(part in NOT_SPEC_DIRS or part.startswith(".") for part in rel.parts[:-1]):
+        if any(part in OUTPUT_DIRS or part.startswith(".") for part in rel.parts[:-1]):
             continue
         if is_spec(p):
             out.append(p)
