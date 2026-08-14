@@ -206,6 +206,25 @@ def _int(v):
         return None
 
 
+def vault_parts() -> dict:
+    """
+    {pn: (latest rev, is an assembly)} for the whole vault, newest revision won.
+
+    What the quote pages need to know about the vault and nothing more: which
+    part numbers exist, so a part number can be a link rather than text, and
+    which of them are assemblies, so "nobody has quoted this" is not said about
+    something you make rather than buy.
+    """
+    from . import vault as vaultmod
+
+    out: dict = {}
+    for (pn, rev), r in vaultmod.resolve().items():
+        best, _asm = out.get(pn, (None, False))
+        if best is None or (_int(rev) or 0) >= (_int(best) or 0):
+            out[pn] = (rev, bool(r.record.get("bom")))
+    return out
+
+
 def weigh(pn: str, rev=None):
     """A rolled-up weight tree for one part number, out of the vault."""
     from . import rollup as rollupmod
@@ -217,14 +236,36 @@ def weigh(pn: str, rev=None):
     return rollupmod.rollup(pn, rev if rev is not None else rec.get("rev"), lookup)
 
 
-def price(pn: str, rev=None, qty: float = 1.0):
-    """(node, lines, total, unpriced, offers, problems) for a build of `qty`."""
-    from . import vendors as vendorsmod
+def price(pn: str, rev=None, qty: float = 1.0, as_of=None):
+    """
+    (node, costing, offers, problems) for a build of `qty`.
+
+    `costing` is a `quotes.Costing`: the lines, the total, and the three
+    kinds of gap that make it a lower bound. `as_of` prices against the quotes
+    that were live on a given day rather than today's.
+    """
+    from datetime import date as _date
+
+    from . import quotes as quotesmod
+
+    # Normalized HERE, at the one point both front ends pass through, so a bad
+    # date fails the same way in a form and on a command line -- and refused
+    # rather than ignored, because silently pricing against today when you
+    # asked for June is a wrong answer that looks like a right one.
+    if isinstance(as_of, str):
+        as_of = as_of.strip()
+        if as_of:
+            try:
+                as_of = _date.fromisoformat(as_of)
+            except ValueError:
+                raise Refused(f"as-of date {as_of!r} is not YYYY-MM-DD") from None
+        else:
+            as_of = None
 
     node = weigh(pn, rev)
-    offers, problems = vendorsmod.load()
-    lines, total, unpriced = vendorsmod.cost(node, qty, offers)
-    return node, lines, total, unpriced, offers, problems
+    offers, problems = quotesmod.load()
+    costing = quotesmod.cost(node, qty, offers, as_of=as_of)
+    return node, costing, offers, problems
 
 
 def patches() -> list:
@@ -379,7 +420,7 @@ def builds() -> list:
 # hundred and seventy files that are not build specs. The same set is what
 # separates the working copy of a document from the staged and frozen ones --
 # every walk over "the project's own files" skips exactly these.
-OUTPUT_DIRS = {"build", "vault", "tmp", "vendors", "__pycache__", ".git"}
+OUTPUT_DIRS = {"build", "vault", "tmp", "quotes", "vendors", "__pycache__", ".git"}
 NOT_SPEC_NAMES = {"export.yaml", "patch.yaml", "manifest.yaml",
                   "derive-manifest.yaml", "slimpdm.config.yaml",
                   "slimpdm.config.yml", "slimpdm.yaml"}

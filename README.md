@@ -19,7 +19,7 @@ because i'm not paying four figures for something that crashes, makes life harde
 - we stack multiple `patch`es to arrive at a particular snapshot which can be `fetch`ed.
 - to make `patch`es we must `build` them. this is done by making a `build spec` in a `.build.yaml` file. `build`ing consists of grabbing the source files (SOLIDWORKS part files, assembly files, etc) and making agnostic outputs from them like STEP, DXF, and PDF. The PDF files get timestamped and watermark removed to help control them.
 - after making a `build` it gets `compare`d and then `merge`d into the `vault` as a `patch`.
-- to top it all off, a `purchased part` can be gotten from a `vendor` with a particular `price structure` (`price` at different `quantity`). we store such information in `.json` files in the `vendors/` folder
+- to top it all off, a `purchased part` can be gotten from a `vendor` with a particular `price structure` (`price` at different `quantity`). we store such information as lists of quotes in `.yaml` files in the `quotes/` folder
 
 ## Problems
 - whenever you save a document in SOLIDWORKS it updates the timestamp or some hash or something in the doc and so it says it's "changed" in the binary even though nothing actually changed. so unless we do some fun read-only locking, you need to actually keep track of what parts you updated.
@@ -38,7 +38,7 @@ cd /d/my/favorite/directory  && slimpdm server
 ```
 
 **The project root is the working directory itself** — its `cad/`, `build/`,
-`vault/` and `vendors/` are what every command reads and writes. Not the nearest
+`vault/` and `quotes/` are what every command reads and writes. Not the nearest
 ancestor holding one of those: that would make the answer depend on what happens
 to exist above you, so the same command from two places could disagree about
 which project it is in. `cd` is the whole interface. No environment variables,
@@ -91,7 +91,7 @@ A build spec names a release and its sources, so the usual form is
 **A build spec is any YAML file with a `sources:` list**, anywhere in the
 project. Not a blessed directory and not a required filename — which folders
 hold CAD is the project's business and changes as generations come and go.
-Everything except the tool's own output (`build/`, `vault/`, `tmp/`, `vendors/`)
+Everything except the tool's own output (`build/`, `vault/`, `tmp/`, `quotes/`)
 is searched, and a bare filename resolves by search, saying so if two of them
 match.
 
@@ -110,7 +110,7 @@ its own — for a development release, `compile` alone is the whole job.
 | `kicad` | no | zip a KiCAD project into a staging directory as a part |
 | `fetch-patch` | no | copy out everything ONE patch froze |
 | `weight` | no | roll a nested BOM up into a weight, and say where it comes from |
-| `cost` | no | what an assembly costs to buy, from `vendors/` |
+| `cost` | no | what an assembly costs to buy, from `quotes/` |
 | `usage` | no | which geometry an assembly actually references |
 | `sw-probe` | yes | report what this SolidWorks install's COM surface really returns |
 
@@ -258,36 +258,268 @@ because a total over a partly-valued BOM is a lower bound wearing a total's
 clothes.
 
 Only leaves are priced: a subassembly is made, not bought, and pricing it as
-well as its contents doubles every figure.
+well as its contents doubles every figure. **Cost lines name the revision** —
+`SC-0303.V5` — because that is what a vendor either supplies or does not.
 
-### `vendors/`
+### `quotes/` — every file is a list of quotes
 
-One file per vendor, YAML or JSON, keyed by our part number:
+**The unit is a quote.** A quote is one priced document, from one vendor, on
+one day, for particular revisions of particular parts. Every file in `quotes/`
+is a **list** of them — YAML or JSON, nothing above the list, each item a whole
+quote:
 
 ```yaml
-# vendors/mcmaster.yaml
-vendor: McMaster-Carr
-currency: USD
-parts:
-  SC-0303:
-    sku: 91290A115
-    moq: 1
-    breaks:
-      - {qty: 1,   price: 0.42}
-      - {qty: 50,  price: 0.31}
-      - {qty: 100, price: 0.24}
+# quotes/oshcut.yaml
+- vendor: OSHCUT
+  kind: custom            # standard | custom | manual
+  issued: 2026-07-14
+  valid_through: 2026-10-12
+  reference: Q-88213      # the vendor's own quote number
+  currency: USD
+  leadtime: 2 weeks       # applies to every part below that omits one
+  parts:
+    SC-0155:
+      rev: 5              # the revision of SC-0155 this line prices
+      sku: LASER-0155
+      moq: 1
+      leadtime: 7-10 days # optional: this part beats the quote's
+      breaks:
+        - {qty: 1,  price: 3.39}
+        - {qty: 25, price: 2.85}
+    SC-0160:
+      rev: [4, 5]         # unchanged between them, so it prices both
+      breaks: [{qty: 1, price: 8.00}]
+
+- vendor: OSHCUT          # the same vendor, quoting again in August
+  kind: standard
+  issued: 2026-08-04
+  currency: USD
+  parts:
+    SC-0155:
+      rev: 6
+      breaks: [{qty: 1, price: 3.55}]
 ```
+
+**A file is a container, not a claim.** One per vendor is a good habit and
+nothing depends on it: a file can hold one email's worth of quotes across four
+vendors, or a project's, or a year's. What it cannot do is *add* anything to
+what its quotes say, because there is nowhere left for it to say it. `vendor`,
+`kind`, `issued`, `currency` and `leadtime` are all aspects of a
+quote — a document has a vendor and a date, a folder does not. Every earlier
+version of this shape let the file carry defaults, and every one of them ended
+up with quotes whose provenance depended on which file somebody filed them in.
+
+That also settles the case that kept coming back. One vendor quoting the same
+part twice is **two items in the list**, and two prices for one part number
+never have to pretend to be anything else — a catalog enclosure and the same
+enclosure with our holes in it, four months apart, are simply two quotes.
+
+**A key written twice is a reported problem, not a silent loss.** `parts:` is a
+mapping, so one part appears once per quote; YAML and JSON both keep the last
+of two identical keys, so a `parts:` block naming `SC-0172` twice quietly
+discarded one of the prices — the file plainly said 23.60 and 41.21, the loader
+saw 41.21, and nothing anywhere said so. Two of the real files were doing
+exactly that when this was written. It is caught in the parser now, where both
+keys are still visible, and named.
+
+**`rev:` belongs to the PART, and every part needs one.** One number or a list
+of them — `rev: 5`, `rev: [4, 5]`. A part number is not something you can buy; a
+revision of one is, and a vendor tooled for V4 and V5 has nothing to sell you
+when the drawing moves to V6.
+
+It sits on the part rather than on the quote because that is what it is about:
+one email prices SC-0007 at V5 and SC-0012 at V3, and which drawing each line
+was for is a fact about that line. A quote-level `rev` would be a default, and a
+default is how a part ends up priced at a revision nobody ever wrote down for
+it — so it is refused rather than read.
+
+**There is no "any revision".** A revision was bumped for a reason, so a price
+from before it wants confirming, and a quote that quietly kept applying across
+the bump is the expensive kind of wrong — it prices a build against a drawing
+nobody is making. A part with no `rev:` is refused and prices nothing
+until it says. That holds for catalog parts too: the bolt did not change, but
+the assertion that this price is still the price is exactly what a requote is
+for.
+
+`kind` says what it would cost to get the number again: `standard` is a list
+price anyone can look up, `custom` is work made to our drawing, `manual` is a
+number somebody gave you over the phone. It changes no arithmetic, and it is
+the first thing you want to know when a figure surprises you. An unrecognized
+kind is reported, not ignored — the same rule the config file follows.
+
+**A quote that ran out is not a cheap quote.** It is left out of the total and
+reported as expired, rather than dropped (the vendor is right there and the
+number was real last month) or counted (it is not a price). Absent
+`valid_through` never expires, which is the honest reading rather than a
+lenient one: a web list price has no expiry date, it just changes, and
+inventing a window would refuse to price a catalog bolt over a date nobody
+wrote down.
+
+**The newest quote for a thing is that vendor's price for it.** An older one is
+history, not competition. Without that rule an old cheap quote wins for ever,
+since `cost` takes the lowest total and a January number a July quote replaced
+is still the lowest number in the directory. Undated quotes lose to dated ones:
+a file that does not say when it was written cannot be the newer of two.
+
+**A thing is a SKU**, where the quotes name one. `RB66P06B16B` quoted in August
+and `RB66P06B16B WITH MODS` quoted in February are not a requote — they are two
+things you can buy, one with our holes in it, and superseding the second by the
+first would price a modified part at the catalog price and say nothing about
+it. Quotes naming no SKU fall back to one price per vendor, which is what a
+pull out of a supplier system produces and what every older file means.
+
+`notes:` on a part is what the number does not say — "without mods; pricing is
+for without holes". It is shown beside the price everywhere a quote is listed,
+because on a part with two live quotes it is the field that says which one you
+actually want.
+
+**`slimpdm cost <pn> --as-of 2026-06-01`** prices against the quotes that were
+live on a given day, which is the only reason recording a date is worth
+anything. "Not quoted yet on that date" is reported separately from "expired" —
+they are opposite facts and both leave the part unpriced.
 
 A break is a **floor, not a bracket**: `qty: 50` means "50 or more, each at that
 price". A quantity below the lowest break is not priced at all rather than
-extrapolated — vendors do not sell one at the hundred-off price. Several files
+extrapolated — vendors do not sell one at the hundred-off price. Several quotes
 may offer the same part; `cost` picks the cheapest **by total**, since a vendor
 with a 100-piece minimum can quote the lowest each and still be wrong for a build
 of three.
 
-Vendor files are not in the vault, deliberately. A price is not a revision: it
+**`rev:` scopes a line to what it is a price for.** Only the revisions it names
+are priced from it; `V5` and `5` both parse. There is no way to say "any" — see
+above.
+
+A pull out of a supplier system that does not record which revision a quote was
+for has to be told: `scripts/inventree-pull.py` never knew, because supplier
+rows there attach to whichever part row was in front of whoever typed them, so
+its output needs the revision writing in.
+
+**`leadtime:` is what the vendor said, in their words.** `6 weeks`, `60-90 days
+ARO`, `in stock`, `2-3 weeks, longer if they have to pour`. A string, because
+that is what the fact is — a vendor does not tell you 42, they tell you
+something hedged, and a numeric field pushed the hedge into a comment beside
+it, which is exactly where every real file already had it.
+
+The words are never rewritten. Calendar days are *derived* from them for
+sorting and scheduling, by rules stated rather than clever:
+
+| written | read as | why |
+|---|---|---|
+| `60-90 days` | 90 | a range means its **slow end** — the optimistic end is wrong in the expensive direction |
+| `6 weeks` / `2 months` | 42 / 60 | weeks are 7 days, months 30, calendar — their factory does not keep our holidays |
+| `10 business days` | 14 | converted at 7/5, the one guess here, made in the open |
+| `in stock`, `same day` | 0 | a real answer, and different from saying nothing |
+| `about a week`, `a couple of weeks` | 7 / 14 | quotes are written by people |
+| `60-90 days, often in stock` | 90 | **a stated number beats the words around it** — scheduling the hope is how a build waits on stock nobody promised |
+| `call for availability` | *unknown* | no number in it; still displayed, schedules nothing |
+| `14` | 14 | a bare number is days |
+
+**A build takes the longest lead.** Ten parts arriving in a week and one
+arriving in ten weeks is a ten-week build, so `cost` reports the longest among
+the offers it priced from, quotes **that offer's own phrasing**, and **names
+the part that sets it** — an average would describe a delivery nobody is
+waiting for. A priced part whose quote says nothing is listed as unknown rather
+than counted as instant; it is the likeliest thing to be the real pacing item,
+precisely because nobody asked.
+
+Days rather than a date, because a quote says "ships in three weeks", not
+"ships on the 4th" — the date depends on when you order. A `leadtime:` that
+parses as a date is refused for that reason. The old `lead_days:` key is
+refused too, naming its replacement: a key the tool ignores is a key you
+believe is doing something.
+
+**Cheapest and soonest are different questions**, and `cost` answers the first.
+The lead it reports is the lead of the quotes the total was built from, not the
+best available — so every page lists lead beside price, because paying more to
+wait less is your call.
+
+**"Sold, but not at this revision" is reported separately from "not priced".**
+They are different jobs: the first is an engineering question — did the change
+matter enough to need a new quote — and the second is a purchasing one. Rolled
+together, the only distinction that tells you which is lost, and a part with a
+vendor file that covers V5 looks priced until you read the revisions.
+
+### Where prices show up
+
+- **On the part's own page**, as a Quotes table: vendor, kind, SKU, the dates it
+  runs between, which revisions, MOQ and every break. Quotes that are *not* a
+  price are listed too — struck through, and each labelled with why: superseded,
+  expired, not yet issued, or for another revision. Answering "who sells this"
+  with silence, when a quote for V5 is sitting in the file, is worse than an
+  answer you have to read.
+- **In the vault index**, as four sortable columns: `buy` (the best unit price
+  for the latest revision, blank where nobody quoted it, `V?` where somebody
+  sells the part but named other revisions, `old` where every quote has run
+  out), `from` (the vendor that price is from, `+2` where others also quote
+  it), `lead` (the shortest live lead), and `quotes` (`3/5` — five on file,
+  three of them a price today, linking to the part's own Quotes table). A blank
+  `buy` used to be the only signal, and it looks identical whether nobody ever
+  quoted the part or five quotes all expired.
+- **On an assembly**, in the Roll-up, as the rolled cost and lead of one build.
+- **`cost this at any quantity…`** on any page with a price, since breaks and
+  minimums make the answer for ten more than ten times the answer for one.
+- **On `/quotes` in the server** — every quote on file, what each is *today*
+  (live, expired, not yet issued), what each vendor adds up to, and which parts
+  are covered. Editable in place, validated by the same loader that prices from
+  it, so a file the page accepts is a file `cost` can read.
+- **And what is NOT there.** `/quotes` ends with **Not quoted**: every purchased
+  part in the vault that has no quote at all — not an expired one, not one for
+  another revision, nothing. Those are invisible in every other table by
+  construction, because there is no row to look at, so they are counted from the
+  vault side and each links straight to the form. Assemblies are left out; they
+  are made, not bought.
+- **Part numbers on the quote pages link into the vault**, and one that does not
+  is a number the vault has never heard of — usually a typo in a quote file,
+  which plain text shows and a dead link would hide.
+
+Quote data is *baked into* the generated pages, so editing a quote invalidates
+them: the server regenerates before serving whenever anything a page was built
+from is newer than the page — records, quotes, `slimpdm.config.json`, or
+`site.py` itself. That list is the whole contract. Anything missing from it is
+something you can edit and watch the browser ignore, which is what `quotes/`
+did until a part page went on showing an offer that had been moved to a
+different part number.
+
+That first one is the one that was missing. Prices used to appear only inside
+the Roll-up section, which renders nothing for a part with no children — so
+vendor data was invisible on precisely the parts that had it, since every
+purchased part is a leaf.
+
+### Writing a quote down
+
+`slimpdm server` → **quotes**, or **write down a quote for this…** on any part
+page. The form asks for the vendor, the day it was issued, when it stops being
+true, the price breaks (`1 @ 3.39, 25 @ 2.85` — as it reads in the email), MOQ,
+lead time, SKU, notes and which revisions it covers, and writes
+`quotes/<vendor>-<issued>.yaml`. Three things it can write, because they are
+three different facts:
+
+- **A new file** — a vendor you have no quotes from yet.
+- **A part added to the last quote in a file** — one email quoting six parts is
+  *one* quote, so the other five go into the document that already exists.
+- **A new quote inside a file** — the same vendor quoted again, or quoted a
+  different version of the part. It lands as another item in the list of the
+  file that already has their name on it, stating its own vendor and dates
+  like every other item.
+
+All of it is a text append, so your comments and ordering survive, and all of
+it is read back through the loader before anything is written: the file must
+end up holding the number of quotes expected with the part in the one it was
+meant for, or nothing is saved and the message says to use the editor.
+
+It never edits a price that is already there. A vendor requoting a part is a
+new quote, and the newest one for that SKU is what prices a build; overwriting
+the old entry would destroy the record that makes that work.
+
+The document fields are on the form rather than assumed because they are what
+makes a number mean something a year later. A form quick enough to skip them
+would manufacture exactly the undated, never-expiring figures this shape exists
+to stop.
+
+Quote files are not in the vault, deliberately. A price is not a revision: it
 changes without the part changing, and freezing it write-once would mean a new
-revision of a bolt every time a quote expired.
+revision of a bolt every time a quote expired. Nor is a quote a purchase
+record — it is what you were offered, not what you paid or to whom.
 
 ### `slimpdm.config.json`
 
@@ -392,7 +624,7 @@ The tree slimpdm is *run against*:
   build/                staging directories, rebuilt at will
   tmp/                  where `fetch-patch` lands by default
   slimpdm.config.json   optional: accent color, color scheme
-  vendors/              purchased-part pricing, editable, NOT versioned
+  quotes/               purchased-part pricing, editable, NOT versioned
 ```
 
 This repo:
@@ -424,7 +656,7 @@ slimpdm/
       titleblock.py     what goes into a drawing's title block at PDF time
       kicad.py          KiCAD projects as parts
       rollup.py         nested-BOM traversal: weight, cost, counts
-      vendors.py        price structures, and picking the cheapest offer
+      quotes.py         quotes, price breaks, lead times, cheapest offer
       config.py         slimpdm.config.json -- accent color and scheme
       store.py          hashing, and YAML/JSON index reading and writing
 ```
@@ -469,15 +701,21 @@ a 2 lb steel bracket is 2.5 mm long.
 - [x] have a way to actually fetch a particular patch into a folder (default to tmp/patch_name)
 - [x] KiCAD export (.zip the whole thing, for now, I guess?)
 - [x] weight viewer breakdown
-- [x] vendor data — `vendors/*.yaml`, price breaks, MOQ, cheapest-by-total, assembly cost at any build quantity
+- [x] vendor data — `quotes/*.yaml`, price breaks, MOQ, cheapest-by-total, assembly cost at any build quantity
 - [x] Redlines are no longer a gate. `--redline` waived the *whole* review gate, not just "a frozen revision exists and differs"; the warning is now purely front-end.
 - [x] hotkey in the part view to open the base file (e.g. the one in cad/ ) in SOLIDWORKS. ctrl-o to open sldprt/asm, ctrl-shift-o to open slddrw. It is possible: the shell association, not COM, and only from the server — the page names the files and the server finds the working copy. Several files of that name put up a picker rather than refusing.
-- [x] pull data from sc-inventree.thadhughes.xyz to populate /d/SC/hardware with vendor data, and give diffs on any properties (this is a one-off task, not something we'd ever do again). Run 2026-08-03: 18 vendor files, 98 priced parts, and a 52-part property report. `/d/SC/hardware/scripts/inventree-pull.py` reads `INVENTREE_URL` / `INVENTREE_TOKEN` from the environment and is deliberately NOT a slimpdm verb — nothing here should know InvenTree existed. It writes `vendors/*.yaml` (one file per vendor and currency, never over a file it did not write) and *reports* property differences against the vault rather than applying them, because the vault is write-once and the fix belongs in SolidWorks.
+- [x] pull data from sc-inventree.thadhughes.xyz to populate /d/SC/hardware with vendor data, and give diffs on any properties (this is a one-off task, not something we'd ever do again). Run 2026-08-03: 18 vendor files, 98 priced parts, and a 52-part property report. `/d/SC/hardware/scripts/inventree-pull.py` reads `INVENTREE_URL` / `INVENTREE_TOKEN` from the environment and is deliberately NOT a slimpdm verb — nothing here should know InvenTree existed. It wrote `vendors/*.yaml` (one file per vendor and currency, never over a file it did not write; that directory is now `quotes/` and the shape is a list, so re-running it would need updating first) and *reports* property differences against the vault rather than applying them, because the vault is write-once and the fix belongs in SolidWorks.
     - [x] **A price break is quoted in the supplier's units.** McMaster's `qty: 1, price: 13.57` is a box of 100, so quantities multiply by `pack_quantity` and prices divide by it. Copied across unchanged it said a screw costs 13.57. Measured, not assumed: every pack SKU in the catalog carries one break between 12 and 14, while the SKUs with no pack quantity in the same file carry ordinary per-piece prices.
-    - [x] The pull reads `vendors/` back through slimpdm's own loader afterwards and names every part offered by two files, because `cost` takes the cheapest total and a leftover file wins silently. It caught the shipped example files pricing SC-0303 at 1.26 against the real 13.57; they were illustrative by their own admission and are gone.
+    - [x] The pull reads the quote files back through slimpdm's own loader afterwards and names every part offered by two files, because `cost` takes the cheapest total and a leftover file wins silently. It caught the shipped example files pricing SC-0303 at 1.26 against the real 13.57; they were illustrative by their own admission and are gone.
 - [x] respect a slimpdm.config.json file in the root dir with these properties: `color` (accent, `#` optional) and `color-scheme` (light/dark/auto). `.yaml` accepted too. Editing it invalidates the generated pages, which bake it in.
 - [x] writing patches out is now a **snapshot**: that patch and all priors, de-versioned to the original filenames so SolidWorks can open them, newest revision of each part only, with a checkbox to also write superseded ones into `superseded/`.
 - [x] build specs are found anywhere in the project, by content (`sources:`), not in a hardcoded list of folders.
+- [x] **lead time.** `leadtime:` on a quote and on a part (the part wins, the document's applies to the rest), holding the vendor's own words — `60-90 days ARO`, `in stock`, `about a week`. It started as `lead_days: <int>` and that was wrong: every real file had already pushed the hedge into a comment beside the number, which is the file telling you the fact is a phrase. Calendar days are derived for sorting and scheduling — slow end of a range, 7/5 for business days, a stated number beating "often in stock" — and never shown in place of what the vendor actually said. `cost` reports the longest among the offers it priced from and names the part that sets it; a priced part whose quote is silent is reported as unknown rather than counted as instant, which is what would let a schedule quietly rest on the parts that happened to mention a number.
+- [x] **`/quotes` in the server** — every quote on file with what it is *today*, a by-vendor roll-up (derived, not stored: the unit is the quote), the parts covered, and an editor per file. Saving is validated by `quotes.read_quotes`, the same function `load` calls, so the page cannot accept a file that costing will later reject.
+- [x] **a revision on every quoted part, required.** `rev:` — one number or a list — says what that line is a price FOR. It lives on the part, not on the quote: one email prices SC-0007 at V5 and SC-0012 at V3, and a quote-level default is how a part gets priced at a revision nobody wrote down for it, so one is refused rather than read. There is no "any revision" either — a rev was bumped for a reason, so a price from before it needs confirming rather than quietly carrying over, catalog parts included. All 102 lines in the 20 real files carry `rev: 5`, which is the whole vault.
+- [x] **`/quotes` says what is missing.** A directory of quotes can only show what somebody already priced; the question at the end of a costing is the opposite one. The page ends with the purchased parts in the vault that have no quote at all (53 of 148 when this was written), each linking to the form, assemblies excluded because they are made rather than bought. Part numbers everywhere on those pages link into the vault, and one that does not is a number the vault has never heard of.
+- [x] **several quotes in one file.** First as a `quotes:` list under a file header, then — once it was clear the header was the problem — as the whole shape: `vendors/` became `quotes/`, and every file in it is a plain list of quote objects with no header above them, each carrying its own vendor, kind, dates, currency, lead time and `revisions`. A file is a container and adds nothing; the earlier versions all let provenance depend on which file something was filed in. `parts:` is a mapping, so a part written twice in one quote was silently losing a price — both YAML and JSON keep the last of two identical keys. That is now caught in the parser and named; it had eaten a price in two of the eighteen real files (SERPAC's un-modded enclosure, AutomationDirect's second sensor variant), both since restructured. Superseding now keys on vendor AND sku, because "RB66P06B16B WITH MODS" is not a requote of "RB66P06B16B" and pricing a modified part at the catalog price is the silent kind of wrong.
+- [x] **writing a quote down from the browser.** `write down a quote for this…` on any part page, and a part box on `/quotes`. Breaks are typed as they read in the email (`1 @ 3.39, 25 @ 2.85`). One email quoting six parts is one quote, so it can append a part into an existing file — as text, comments intact, refused if `parts:` is not where the lines would land. It never overwrites a price: a requote is a new quote, and the newest from a vendor is what prices a build.
 
 
 ### pause

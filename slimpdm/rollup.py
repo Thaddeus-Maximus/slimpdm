@@ -160,6 +160,39 @@ def flatten(node: Node, leaves_only: bool = True) -> dict:
     return out
 
 
+def flatten_by_rev(node: Node, leaves_only: bool = True) -> dict:
+    """
+    (pn, rev) -> (total qty, total value). `flatten`, keeping the revision.
+
+    Buying is the reason this exists. A part number is not something you can
+    order -- a revision of one is, and a vendor may supply V4 and V5 and not
+    V6. A tree that reaches the same part number at two revisions therefore
+    has two things to buy, and adding them into one line asserts they are
+    interchangeable, which is exactly the question the revision was recorded
+    to answer.
+
+    `flatten` stays keyed by part number alone, deliberately: for a WEIGHT the
+    revision does not change "how much of this is in here", and splitting the
+    rows there would only make the heaviest-parts table longer.
+    """
+    out: dict = {}
+
+    def walk(n: Node):
+        if not (leaves_only and n.children):
+            key = (n.pn, n.rev)
+            q, v = out.get(key, (0.0, None))
+            q += n.qty
+            if n.own is not None:
+                v = (v or 0.0) + n.own
+            out[key] = (q, v)
+        for c in n.children:
+            walk(c)
+
+    for c in node.children:
+        walk(c)
+    return out
+
+
 def contributors(node: Node, limit: int = 12) -> list:
     """
     The leaf parts that account for the most, biggest first.

@@ -183,11 +183,14 @@ def main(argv=None) -> int:
     wt.add_argument("-n", "--top", type=int, default=15, help="how many contributors to list")
 
     ct = sub.add_parser(
-        "cost", help="what an assembly costs to buy, from vendors/"
+        "cost", help="what an assembly costs to buy, from quotes/"
     )
     ct.add_argument("pn", help="part number, e.g. SC-A013")
     ct.add_argument("--rev", type=int, default=None, help="default: the latest in the vault")
     ct.add_argument("--qty", type=float, default=1.0, help="how many to build (default 1)")
+    ct.add_argument("--as-of", dest="as_of", default=None, metavar="YYYY-MM-DD",
+                    help="price against the quotes that were live on this day "
+                         "(default today) -- what did this cost in June")
 
     sv = sub.add_parser(
         "server", help="RECOMMENDED. Everything above, from a browser on 127.0.0.1"
@@ -323,30 +326,60 @@ def main(argv=None) -> int:
         return 0
 
     if args.cmd == "cost":
-        from . import api, vendors
+        from . import api, quotes
 
-        node, lines, total, unpriced, offers, problems = api.price(
-            args.pn, args.rev, args.qty)
+        node, c, offers, problems = api.price(
+            args.pn, args.rev, args.qty, as_of=args.as_of)
         for prob in problems:
-            print(f"  vendors: {prob}")
-        cur = vendors.currency_of(offers)
+            print(f"  quotes: {prob}")
+        cur = quotes.currency_of(offers)
         tag = f" {cur}" if cur else ""
-        print(f"{args.pn}.V{node.rev}  x{args.qty:g}")
-        priced = [ln for ln in lines if ln.total is not None]
-        print(f"  {len(priced)} of {len(lines)} distinct parts priced"
-              f"  ->  {total:,.2f}{tag}")
-        if unpriced:
-            # Said before the total is read, not after: a total over a
-            # partially-priced BOM is a lower bound wearing a total's clothes.
-            print(f"  NOT PRICED ({len(unpriced)}): " + ", ".join(unpriced[:12])
-                  + (f" +{len(unpriced) - 12} more" if len(unpriced) > 12 else ""))
+        print(f"{args.pn}.V{node.rev}  x{args.qty:g}   quotes live on {c.as_of}")
+        priced = [ln for ln in c.lines if ln.total is not None]
+        print(f"  {len(priced)} of {len(c.lines)} distinct parts priced"
+              f"  ->  {c.total:,.2f}{tag}")
+
+        # Every gap is stated BEFORE the total is read, and each kind
+        # separately: they are three different jobs. A total over a partly
+        # priced BOM is a lower bound wearing a total's clothes.
+        def gap(label, items):
+            if items:
+                print(f"  {label} ({len(items)}): " + ", ".join(items[:12])
+                      + (f" +{len(items) - 12} more" if len(items) > 12 else ""))
+
+        gap("NOT PRICED", c.unpriced)
+        gap("SOLD, BUT NOT THIS REVISION", c.wrong_rev)
+        gap("QUOTE EXPIRED", c.expired)
+        gap("NOT QUOTED YET ON THIS DATE", c.not_yet)
+
+        # The schedule beside the money, because they are chosen together: the
+        # cheapest vendor for a part is often the slow one. Silent when nothing
+        # quoted a lead at all -- there is no schedule to report and listing
+        # every part as missing one would bury the gaps that matter.
+        if c.lead_days is not None:
+            paced = ", ".join(c.paced_by[:4]) + (
+                f" +{len(c.paced_by) - 4} more" if len(c.paced_by) > 4 else "")
+            # The vendor's own phrasing, then the date it works out to: the
+            # phrase is what you repeat to whoever asks, and "60-90 days"
+            # carries a hedge that a date on its own drops.
+            print(f'  LONGEST LEAD: "{c.lead}" ({c.lead_days} d), set by {paced}'
+                  f"  ->  all in by {c.ready_by()} if ordered {c.as_of}")
+            gap("NO LEAD TIME QUOTED", list(c.unknown_lead))
+            if c.lead_is_lower_bound:
+                print("    (a lower bound: parts above are unpriced or carry no "
+                      "quoted lead time)")
         if priced:
             print()
             print("  most expensive first:")
             for ln in priced[:args_top(args)]:
                 buy = f"buy {ln.bought:g}" if ln.bought != ln.qty else ""
-                print(f"    {ln.pn:<18} need {ln.qty:<7g} {buy:<10}"
-                      f"{ln.total:9,.2f}  {ln.offer.vendor}")
+                # The quote, not just the vendor: two numbers from one vendor
+                # are two quotes, and which one this came from is the whole
+                # reason a surprising figure is traceable.
+                lead = f" [{ln.offer.lead}]" if ln.offer.lead else ""
+                print(f"    {ln.label:<18} need {ln.qty:<7g} {buy:<10}"
+                      f"{ln.total:9,.2f}  {ln.offer.vendor} "
+                      f"({ln.offer.quote.describe()}){lead}")
         return 0
 
     if args.cmd == "fetch-patch":

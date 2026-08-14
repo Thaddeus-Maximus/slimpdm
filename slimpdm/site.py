@@ -31,7 +31,7 @@ import html
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import compare, paths, store, vault as vaultmod
@@ -56,6 +56,10 @@ VERSIONED = re.compile(r"^(?P<pn>.+)\.V(?P<rev>\d+)$", re.IGNORECASE)
 # copy on disk simply has one fewer button.
 FETCH_SLOT = '<span class="fetch-slot" data-patch="%s"></span>'
 COST_SLOT = '<span class="cost-slot" data-pn="%s"></span>'
+# Separate from COST_SLOT because the two appear under opposite conditions: you
+# can only cost a part something already prices, and the part you most want to
+# quote is the one nothing prices at all.
+QUOTE_SLOT = '<span class="quote-slot" data-pn="%s"></span>'
 OPEN_SLOT = '<span class="open-slot" data-source="%s" data-drawing="%s"></span>'
 
 
@@ -375,6 +379,12 @@ p.note, p.hint { margin:.2rem 0 .8rem; max-width:70ch; }
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #pdmnav a.busy { font-weight:700; opacity:1; }
 #pdmnav a.busy::before { content:"CF"; margin-right:.35rem; }
+/* An offer for a revision you are not looking at. Shown rather than hidden --
+   "who sells this" answered with silence, when a quote for V5 is sitting in
+   the file, is worse than an answer you have to read. Quiet, struck, and
+   still legible. */
+tr.stale-offer td { color:var(--muted); text-decoration:line-through; }
+tr.stale-offer td:nth-child(3) { text-decoration:none; color:var(--warn); }
 /* The "which one did you mean" picker. Styled HERE and not in server.py's
    sheet, even though only the server ever opens it: it appears on a GENERATED
    page, and a generated page carries this stylesheet and no other. Put in the
@@ -745,6 +755,10 @@ def render_release_part(rec, recs, d, page, thumb, base, prev=None, next_=None) 
         f'<h2>Drawing</h2><iframe class="pdf" src="{_pdf_src(pdf, page)}" title="{_esc(pn)} drawing"></iframe>'
         if pdf else ""
     )
+    # A staged part is priced against the revision it carries, the same way a
+    # frozen one is against the revision it froze. `quotes/` is not in the
+    # vault, so it is equally current for both.
+    offers_html = render_offers(pn, rec.get("rev"), _OFFERS[0])
     flag = ('<span class="flag" title="a modelling helper, not a catalog part">geometric rep</span>'
             if rec.get("geometric_rep") else "")
     body = f"""<a class="back" href="{_rel(base / 'index.html', page)}">&larr; index</a>
@@ -756,6 +770,7 @@ def render_release_part(rec, recs, d, page, thumb, base, prev=None, next_=None) 
   <div>{hero}<table class="kv">{_meta_rows(rec)}</table><p class="links">{links}</p></div>
   <div>{pdf_html}{kids_html}{used_html}</div>
 </div>
+{offers_html}
 {_flip(prev, next_)}"""
     return _page(f"{pn} - {rec.get('description') or ''}", body,
                  _flip_script(prev, next_))
@@ -991,7 +1006,7 @@ def _design_hashes(rec: dict) -> dict:
 # Vendor offers are loaded ONCE per `site` run and shared by every page. A
 # mutable holder rather than a module constant so the loader can fill it after
 # printing whatever was wrong with the files -- 174 pages each re-reading
-# vendors/ and each printing the same parse error is not a report, it is noise.
+# quotes/ and each printing the same parse error is not a report, it is noise.
 _OFFERS = [{}]
 
 
@@ -1020,6 +1035,116 @@ def _money(v, cur: str) -> str:
     return "&mdash;" if v is None else (f"{v:,.2f} {cur}" if cur else f"{v:,.2f}")
 
 
+def render_offers(pn, rev, offers) -> str:
+    """
+    Who sells this part, at what price, for which revisions.
+
+    **On the part's own page, because that is where somebody looks.** This did
+    not exist, and the effect was that vendor data was invisible on precisely
+    the parts that had it: prices only ever appeared inside the Roll-up
+    section, `render_rollup` returns nothing for a part with no children, and
+    every purchased part is a leaf. A hundred and seventy pages of CAD
+    metadata, ninety-eight parts with quotes on file, and no page showed one.
+
+    Offers that do NOT cover this revision are listed too, greyed and labelled.
+    Hiding them would answer "who sells this" with silence for a part whose
+    vendor is right there in the file under another revision -- and that is
+    the case where you most need to know a quote exists, because it is the one
+    where somebody has to decide whether the change mattered.
+    """
+    lst = offers.get(pn) or []
+    if not lst:
+        return ""
+    from . import quotes as quotesmod
+
+    day = date.today()
+    s = quotesmod.sort_offers(offers, pn, rev, day)
+    # Usable first, then the reasons, each labelled with WHY it is not a
+    # price. One table, because "who sells this" has one answer and the
+    # qualifications belong beside it rather than in three tables you have to
+    # notice.
+    groups = ((s.live, ""), (s.superseded, "superseded"),
+              (s.expired, "expired"), (s.future, "not yet"),
+              (s.other_rev, "other revision"))
+
+    rows = []
+    for group, why in groups:
+        for o in sorted(group, key=lambda x: min((p for _q, p in x.breaks), default=0.0)):
+            q = o.quote
+            breaks = ", ".join(f"{qy:g}+ @ {p:,.4g}" for qy, p in o.breaks)
+            sku = (f'<a href="{_esc(o.url)}">{_esc(o.sku or "link")}</a>'
+                   if o.url else _esc(o.sku))
+            valid = (f"{_esc(q.issued or '?')} &rarr; "
+                     f"{_esc(q.valid_through) if q.valid_through else 'no end'}")
+            note = {
+                "": "",
+                "superseded": "a later quote for this SKU replaced it",
+                "expired": f"ran out {_esc(q.valid_through)}",
+                "not yet": f"issued {_esc(q.issued)}, after this date",
+                "other revision": f"not V{_esc(rev)}",
+            }[why]
+            # The reference travels WITH the reason, never instead of it. The
+            # vendor's own quote number is most wanted on exactly the rows
+            # that have a reason -- it is what you cite when you ring them
+            # about the quote that ran out. The part's own note goes first:
+            # "without mods -- pricing is for no holes" is the whole reason
+            # two rows from one vendor are two prices and not a mistake.
+            note = " · ".join(x for x in (_esc(o.notes), note,
+                                          _esc(q.reference)) if x)
+            rows.append(
+                ("<tr>" if not why else '<tr class="stale-offer">')
+                + f"<td>{_esc(q.vendor)}</td>"
+                f'<td><span class="flag">{_esc(q.kind)}</span></td>'
+                f"<td>{sku}</td>"
+                f'<td class="num">{valid}</td>'
+                f'<td class="num">{_esc(o.supplies)}</td>'
+                f'<td class="num">{o.moq:g}</td>'
+                f'<td>{_esc(o.lead) or "&mdash;"}</td>'
+                f"<td>{_esc(breaks)}</td>"
+                f'<td class="note">{note}</td>'
+                f'<td class="note">{_esc(q.where)}</td></tr>'
+            )
+
+    if s.live:
+        cheapest = min(min(p for _q, p in o.breaks) for o in s.live)
+        cur = s.live[0].currency
+        # Cheapest and soonest are stated side by side because they are often
+        # different vendors, and a page that showed only the price would let
+        # you pick the slow one without ever seeing the choice.
+        quickest = quotesmod.soonest(s.live)
+        speed = ("" if quickest is None else
+                 f", soonest <b>{_esc(quickest.lead)}</b>")
+        head = (f'<p class="same">{len(s.live)} live quote(s) for V{_esc(rev)} on '
+                f"{_esc(day)}, from <b>{cheapest:,.4g} {_esc(cur)}</b> each at the "
+                f"best break{speed}. A break is a floor, not a bracket: below the "
+                "lowest quantity a vendor is not selling, so nothing is priced "
+                "there.</p>")
+    else:
+        # Which kind of nothing, because the answer to "why can I not buy
+        # this" is different in each case and all three look identical from a
+        # total that simply omits the part.
+        reason = ("every quote for it has run out &mdash; the vendors are below, "
+                  "so ask again" if s.expired else
+                  "the quotes on file name other revisions, so somebody has to "
+                  "decide whether the change matters" if s.other_rev else
+                  "nothing on file applies")
+        head = (f'<p class="changed"><b>No live quote for V{_esc(rev)} on '
+                f"{_esc(day)}</b> &mdash; {reason}.</p>")
+
+    return f"""<h2 id="quotes">Quotes</h2>
+{head}
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>vendor</th><th>kind</th><th>sku</th><th>issued &rarr; through</th>
+<th>supplies</th><th>moq</th><th>lead</th><th>price breaks</th><th></th><th>file</th>
+</tr></thead><tbody>{"".join(rows)}</tbody></table></div>
+<p class="note">Each file in <code>quotes/</code> is a list of quotes, and a
+quote is one priced document from one vendor on one day, for the revisions it
+names. They are read at the moment a page is written, and they are <b>not</b>
+in the vault &mdash; a price is not a revision, it changes without the part
+changing, and freezing it write-once would mean a new revision of a bolt every
+time a quote expired.</p>"""
+
+
 def render_rollup(pn, rev, lookup, offers) -> str:
     """
     Weight and cost for one revision, rolled up through its pinned BOM.
@@ -1029,7 +1154,7 @@ def render_rollup(pn, rev, lookup, offers) -> str:
     -- quantity breaks make other quantities a different question, and that one
     is the command line's (`slimpdm cost <pn> --qty N`).
     """
-    from . import rollup as rollupmod, vendors as vendorsmod
+    from . import quotes as quotesmod, rollup as rollupmod
 
     node = rollupmod.rollup(pn, rev, lookup)
     if not node.children:
@@ -1063,30 +1188,64 @@ def render_rollup(pn, rev, lookup, offers) -> str:
 
     cost_html = ""
     if offers:
-        lines, grand, unpriced = vendorsmod.cost(node, 1.0, offers)
-        cur = vendorsmod.currency_of(offers)
+        c = quotesmod.cost(node, 1.0, offers)
+        lines, grand = c.lines, c.total
+        cur = quotesmod.currency_of(offers)
         priced = [ln for ln in lines if ln.total is not None]
         crows = "".join(
-            f'<tr><td class="pn">{_esc(ln.pn)}</td>'
+            f'<tr><td class="pn">{_esc(ln.label)}</td>'
             f'<td class="num">{ln.qty:g}</td>'
             f'<td class="num">{ln.bought:g}</td>'
             f'<td class="num">{_money(ln.total, cur)}</td>'
-            f"<td>{_esc(ln.offer.vendor)}</td></tr>"
+            f'<td>{_esc(ln.offer.lead) or "&mdash;"}</td>'
+            f"<td>{_esc(ln.offer.vendor)}</td>"
+            f'<td class="note">{_esc(ln.offer.quote.describe())}</td></tr>'
             for ln in priced[:15]
         )
-        missing = (f'<p class="changed">{len(unpriced)} of {len(lines)} parts have no '
-                   "vendor entry, so this is what the priced ones cost and nothing "
-                   "more.</p>" if unpriced else "")
-        cost_html = f"""<h4>Cost, one build</h4>
+        missing = ""
+        for items, why in (
+            (c.unpriced, f"of {len(lines)} parts have no quote at all, so this is "
+                         "what the quoted ones cost and nothing more"),
+            (c.wrong_rev, "part(s) are sold, but not at the revision this build "
+                          "pins &mdash; the quote on file names other revisions"),
+            (c.expired, "part(s) have a quote that ran out, so it is not a price"),
+            (c.not_yet, "part(s) were not quoted yet on this date &mdash; the "
+                        "quote on file was issued later"),
+        ):
+            if items:
+                shown = ", ".join(items[:8])
+                missing += (f'<p class="changed">{len(items)} {why} '
+                            f"&mdash; {_esc(shown)}"
+                            + (f" +{len(items) - 8} more" if len(items) > 8 else "")
+                            + ".</p>")
+        # The longest lead, not the average: everything else arriving in a week
+        # is still a ten-week build if one thing takes ten weeks.
+        if c.lead_days is None:
+            sched = ('<p class="note">No quote here states a lead time, so this '
+                     "build has no schedule on file.</p>")
+        else:
+            bound = (" It is a lower bound &mdash; parts named above are "
+                     "unpriced or carry no quoted lead time."
+                     if c.lead_is_lower_bound else "")
+            sched = (f'<p class="same">longest lead <b>{_esc(c.lead)}</b>, set by '
+                     f"{_esc(', '.join(c.paced_by[:4]))}"
+                     + (f" +{len(c.paced_by) - 4} more" if len(c.paced_by) > 4 else "")
+                     + f" &mdash; all of it in hand by {_esc(c.ready_by())} if "
+                     f"ordered {_esc(c.as_of)}.{bound}</p>")
+        cost_html = f"""<h4>Cost and lead, one build</h4>
 {missing}
 <p class="same">priced parts total <b>{_money(grand, cur)}</b>
 ({len(priced)} of {len(lines)})</p>
+{sched}
 <div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>need</th><th>buy</th><th>cost</th><th>vendor</th>
-</tr></thead><tbody>{crows}</tbody></table></div>"""
+<th>part</th><th>need</th><th>buy</th><th>cost</th><th>lead</th><th>vendor</th>
+<th>quote</th>
+</tr></thead><tbody>{crows}</tbody></table></div>
+<p class="note">Quotes live on {_esc(c.as_of)}. An expired quote is not a cheap
+quote &mdash; it is left out of the total and named above. Lead times are the
+vendor's own, in calendar days, and the build takes the longest of them.</p>"""
 
     return f"""<h2>Roll-up</h2>
-{COST_SLOT % _esc(pn)}
 <ul class="stats">
   <li><b>{"&mdash;" if own is None else format(own, ".2f")}</b><span>lb, measured</span></li>
   <li><b>{"&mdash;" if rolled is None else format(rolled, ".2f")}</b><span>lb, from the BOM</span></li>
@@ -1168,6 +1327,17 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
     except Exception as exc:
         print(f"  {pn}: roll-up skipped -- {exc}")
 
+    # Who sells it, for the latest revision -- same reasoning as the roll-up.
+    offers_html = render_offers(pn, revs[0]["_rev"], _OFFERS[0])
+    # The cost link belongs to the PAGE, not to the roll-up, and used to be
+    # emitted inside it. A purchased part has no roll-up, so the one kind of
+    # part you would want to cost at a quantity was the one kind that could
+    # not be. Emitted once, wherever there is anything to cost.
+    cost_link = COST_SLOT % _esc(pn) if (rollup_html or offers_html) else ""
+    # Unconditional, unlike the cost link: a part with no quote at all is
+    # exactly the part somebody has just been emailed a price for.
+    quote_link = QUOTE_SLOT % _esc(pn)
+
     used = _where_used_vault(hist or {}, pn)
     if used:
         rows = "".join(
@@ -1192,7 +1362,10 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
 <h1>{_esc(pn)}</h1>
 <p class="sub">{_esc(revs[0].get("description") or "")} &middot; {len(revs)} revision(s)</p>
 {_open_slot(revs[0])}
+{cost_link}
+{quote_link}
 {rollup_html}
+{offers_html}
 {used_html}
 <h2>History</h2>
 {"".join(blocks)}
@@ -1243,6 +1416,100 @@ def render_patches(vault: Path, page: Path) -> str:
     return _page("vault patches", body, SORT_JS)
 
 
+def _cheapest(pn: str, rev) -> tuple:
+    """
+    (cell, sort key) for the index's `buy` column: the best unit price on file.
+
+    Four distinct answers, and the last three are why this is not just a
+    number. Blank means nobody quoted it at all. A price means there is a live
+    quote. **`V?` means somebody sells the part but the quote names other
+    revisions**, and **`old` means every quote for it has run out** -- from a
+    list view those are the findings, because both look exactly like a priced
+    part until you open the page.
+    """
+    from . import quotes as quotesmod
+
+    if not _OFFERS[0].get(pn):
+        return "", ""
+    s = quotesmod.sort_offers(_OFFERS[0], pn, rev)
+    if s.live:
+        low = min(min(p for _q, p in o.breaks) for o in s.live)
+        return f"{low:,.4g}", f"{low}"
+    if s.expired:
+        return ('<span class="miss" title="every quote for this has expired">old'
+                "</span>", "-1")
+    return ('<span class="miss" title="sold, but not at this revision">V?</span>',
+            "-2")
+
+
+def _who(pn: str, rev) -> tuple:
+    """
+    (cell, sort key) for the index's `from` column: who the `buy` price is from.
+
+    A price with no name beside it is half an answer -- "24.53" and "24.53,
+    OSHCUT, and two other people also sell it" are different situations, and
+    the second one is the one where you have a decision. The cheapest live
+    vendor is named because that is the figure in the column next door; the
+    rest are counted rather than listed, since a list view has room for a name
+    and not for five.
+    """
+    from . import quotes as quotesmod
+
+    live = quotesmod.supplying(_OFFERS[0], pn, rev)
+    if not live:
+        return "", ""
+    best = min(live, key=lambda o: min(p for _q, p in o.breaks))
+    others = len({o.vendor for o in live}) - 1
+    more = (f' <span class="flag" title="other vendors with a live quote">'
+            f"+{others}</span>" if others > 0 else "")
+    return (f'<span title="{_esc(best.sku or best.vendor)}">'
+            f"{_esc(best.vendor)}</span>{more}", best.vendor)
+
+
+def _quote_count(pn: str, rev) -> tuple:
+    """
+    (cell, sort key) for the index's `quotes` column: how many, and how many
+    of them are a price.
+
+    `3/5` reads as "five quotes on file, three of them apply today" -- and the
+    gap between those two numbers is the interesting part of this whole
+    directory. A part with five quotes and none live is invisible in a `buy`
+    column, because a blank there looks exactly like a part nobody ever
+    quoted; here it says 0/5 and links to the five.
+    """
+    from . import quotes as quotesmod
+
+    all_of = _OFFERS[0].get(pn) or []
+    if not all_of:
+        return "", "0"
+    live = len(quotesmod.supplying(_OFFERS[0], pn, rev))
+    cls = "" if live else ' class="miss"'
+    return (f'<a{cls} href="{_esc(pn)}.html#quotes" '
+            f'title="quotes on file, and how many are a price today">'
+            f"{live}/{len(all_of)}</a>", f"{len(all_of)}")
+
+
+def _soonest(pn: str, rev) -> tuple:
+    """
+    (cell, sort key) for the index's `lead` column: the shortest live lead.
+
+    The shortest, where `buy` shows the cheapest, and they are frequently
+    different vendors -- which is the point of having both in one row. A blank
+    means no live quote says, and it sorts last rather than as zero: a part
+    nobody has scheduled must not appear to be the quickest thing in the list.
+
+    The cell is the vendor's own phrase and the sort key is the days read out
+    of it, so a column of "in stock", "2 weeks" and "60-90 days" still sorts
+    into the order those things actually arrive in.
+    """
+    from . import quotes as quotesmod
+
+    quick = quotesmod.soonest(quotesmod.supplying(_OFFERS[0], pn, rev))
+    if quick is None:
+        return "", "999999"
+    return quick.lead, f"{quick.lead_days}"
+
+
 def render_vault_index(hist, vault, page, thumbs) -> str:
     rows = []
     for pn in sorted(hist):
@@ -1252,12 +1519,31 @@ def render_vault_index(hist, vault, page, thumbs) -> str:
         mini = f'<img class="mini" src="{_rel(t, page)}" alt="" loading="lazy">' if t else ""
         w = str(latest.get("weight") or "")
         wnum = re.match(r"[\d.]+", w)
+        # What it costs to buy one, at the best break, from whoever supplies
+        # THIS revision. A column rather than a page you have to open: the
+        # question "which of these do we buy, and is anything unpriced" is
+        # asked of the whole list at once, and sorting on it answers it.
+        buy = _cheapest(pn, latest["_rev"])
+        # Beside the price, because the two are chosen together and the
+        # cheapest vendor is often the slow one. Sortable, so "what is going to
+        # hold this build up" is a click rather than a reading of every page.
+        lead = _soonest(pn, latest["_rev"])
+        # Who it is from and how many quotes there are, beside the price. The
+        # index is where you ask "which of these do we buy" of the whole list
+        # at once, and a bare number answers that only for the parts where
+        # there is nothing to decide.
+        who = _who(pn, latest["_rev"])
+        nq = _quote_count(pn, latest["_rev"])
         rows.append(
             f'<tr><td>{mini}</td>'
             f'<td class="pn"><a href="{_esc(pn)}.html">{_esc(pn)}</a></td>'
             f'<td>{_esc(latest.get("description"))}</td>'
             f'<td>{_esc(latest.get("material"))}</td>'
             f'<td class="num" data-sort="{wnum.group(0) if wnum else ""}">{_esc(w)}</td>'
+            f'<td class="num" data-sort="{buy[1]}">{buy[0]}</td>'
+            f'<td data-sort="{_esc(who[1])}">{who[0]}</td>'
+            f'<td data-sort="{lead[1]}">{_esc(lead[0])}</td>'
+            f'<td class="num" data-sort="{nq[1]}">{nq[0]}</td>'
             f'<td class="num">{_esc(latest["_rev"])}</td>'
             f'<td class="num">{len(revs)}</td>'
             + _file_cells(latest, vault / latest["_patch"], page, prefix=latest["_stem"])
@@ -1279,6 +1565,10 @@ def render_vault_index(hist, vault, page, thumbs) -> str:
 <h2>Parts</h2>
 <div class="wrap"><table class="grid-t">
 <thead><tr><th></th><th>part</th><th>description</th><th>material</th><th>weight</th>
+<th title="best unit price on file for the latest revision">buy</th>
+<th title="the vendor that price is from, and how many others quote it">from</th>
+<th title="shortest lead time on a live quote for the latest revision">lead</th>
+<th title="quotes that are a price today / quotes on file">quotes</th>
 <th>latest</th><th>revs</th><th>SLDPRT<br>SLDASM</th><th>SLDDRW</th><th>STEP</th><th>PDF</th><th>DXF</th><th>PNG</th></tr></thead>
 <tbody>{"".join(rows)}</tbody></table></div>"""
     return _page("vault", body, SORT_JS)
@@ -1313,14 +1603,14 @@ def run(directory: str, out: str | None = None, thumb: int = 400,
     outdir.mkdir(parents=True, exist_ok=True)
 
     # Once per run, not once per page, and printed once. See _OFFERS.
-    from . import config as configmod, vendors as vendorsmod
+    from . import config as configmod, quotes as quotesmod
 
     for prob in configmod.load(force=True).get("_problems") or []:
         print(f"  config: {prob}")
 
-    _OFFERS[0], vproblems = vendorsmod.load()
+    _OFFERS[0], vproblems = quotesmod.load()
     for prob in vproblems:
-        print(f"  vendors: {prob}")
+        print(f"  quotes: {prob}")
     if _OFFERS[0]:
         print(f"  vendor prices for {len(_OFFERS[0])} part number(s)")
 
