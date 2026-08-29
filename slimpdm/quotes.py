@@ -77,6 +77,97 @@ price anyone can look up, `custom` is work made to our drawing, `manual` is a
 number somebody gave you over the phone. It changes no arithmetic, and it is
 the first thing you want to know when a figure surprises you.
 
+**A part cut from stock is priced by the foot, once.** `SC-0298-18FT` is
+eighteen feet of `SC-0298`, and the part number already says so -- that is what
+the `-{n}{IN|MM|CM|FT}` convention is for. A vendor will sometimes quote the cut
+piece, and then it is an ordinary quote like any other; far more often they
+quote the raw stock per foot, and every length you cut out of it is priced from
+that one number.
+
+So a part in a quote may say `unit: ft` instead of a `rev:`. That marks the line
+as a price for MATERIAL BY THE LENGTH, and `SC-0298-18FT`, `SC-0298-4FT` and
+`SC-0298-30IN` all derive an offer from it: the breaks converted from per-foot
+to per-piece, the minimum converted the same way, the lead time and the vendor
+carried across unchanged. A quote written for the cut piece itself still wins if
+it is cheaper -- both are offers, and `best` ranks them together.
+
+Two consequences worth stating, because they are what makes this safe:
+
+  - **A stock line names no revision, and needs none.** `rev:` is refused on a
+    `unit:` line rather than made optional. A revision of `SC-0298-18FT`
+    describes the cut -- the drawing, the finish, the ends -- and the metal on
+    the vendor's rack is the same metal whatever we did to the drawing. So a
+    stock offer supplies every revision of every variant cut from it, which is
+    the one place the "no any revision" rule does not apply and the reason it
+    does not is that the price was never about our drawing.
+  - **A derived offer says it is derived.** It carries where it came from and
+    how many feet went into it, and every page that shows an offer shows that,
+    because a price nobody typed is exactly the price you want to be able to
+    trace.
+
+**A minimum on stock stays a minimum on stock.** A 100 ft minimum against an 18
+ft piece is 5.56 pieces' worth of material, and that is what you pay for --
+rounding it up to six whole pieces would invent a length nobody is buying, and
+rounding it down would price a build below what the vendor will sell.
+
+**Some prices are for a LOT rather than for a part.** A vendor quotes a set --
+two of SC-0155, three of SC-0160 and one of SC-0161, 120.00 the set and 99.00
+apiece if you take five. There is no per-part price anywhere in that document,
+and manufacturing one by splitting the 120 across the three would be inventing
+three numbers the vendor never gave and then costing a build out of them. So a
+lot is recorded as the thing it is: `lots:` beside `parts:`, and its `breaks`
+are counted in SETS.
+
+```yaml
+- vendor: OSHCUT
+  kind: custom
+  issued: 2026-07-14
+  lots:
+    - name: bracket set
+      contents:
+        SC-0155: {rev: 5,      qty: 2}
+        SC-0160: {rev: [4, 5], qty: 3}
+        SC-0161: {rev: 1,      qty: 1}
+      breaks:
+        - {qty: 1, price: 120.00}   # one set
+        - {qty: 5, price: 99.00}    # five sets or more, each
+```
+
+Everything a part line says, a lot line says the same way and means the same
+thing: `rev:` per part inside `contents:`, because the vendor priced particular
+drawings; `moq:` in sets; `leadtime:` falling back to the quote's; `breaks:` a
+floor and not a bracket. What differs is only what the price is FOR.
+
+**A lot prices a build only when the build wants all of it.** Every part in the
+set has to be one the BOM needs, at a revision the set covers -- a lot with one
+part in it this build has no use for is not a price for this build, and buying
+a set for the two thirds of it you want is a decision rather than something to
+infer from a file. Such a lot is reported as available, not used.
+
+**You buy whole sets, and how many is decided by trying them.** A build needing
+4/3/1 out of a 2/3/1 set can take one set and buy the two extra SC-0155 loose,
+or take two sets and have three SC-0160 and one SC-0161 left over -- and which
+is cheaper depends on the numbers rather than on a principle. So every whole
+count from one set up to the count that covers the build is costed, the
+remainder of each priced from the ordinary per-part quotes, and the cheapest
+wins. The costing says which count it chose, what the sets covered and what was
+left over, because a figure that came out of a search is exactly the one that
+has to show its working.
+
+**A lot competes on OUTLAY, like a vendor.** It is used only if buying the set
+really is cheaper than buying the parts, against the same quotes `best` would
+have picked -- with one thing ranked ahead of the money: a lot that prices a
+part nothing else prices closes a gap, and closing a gap beats saving money on
+a build that could not be bought at all. Where several lots overlap they are
+taken one at a time, biggest saving first, each decided against what the build
+still needs after the ones before it. That is a stated rule rather than a
+search over combinations, and it is exact whenever the lots do not overlap.
+
+**A lot of ONE part is a pack price**, and it needs nothing special to work:
+`contents: {SC-0410: {rev: 2, qty: 100}}` is a box of a hundred priced as a
+box, which is a different fact from a hundred-piece minimum on a per-piece
+price and was not sayable before.
+
 Four things this deliberately is not:
 
   - **Not in the vault.** A price is not a revision. It changes without the
@@ -97,10 +188,46 @@ Four things this deliberately is not:
 
 **A price break is a floor, not a bracket.** `qty: 50, price: 0.31` means "50
 or more, each at 0.31". The applicable break is the highest one at or below the
-quantity, and a quantity below the lowest break is not priced at all rather
-than extrapolated -- vendors do not sell one of something at the hundred-off
-price, and a total built on pretending they do is wrong in the expensive
-direction.
+quantity, and a quantity below the lowest break is never extrapolated down to
+it -- vendors do not sell one of something at the hundred-off price, and a
+total built on pretending they do is wrong in the expensive direction.
+
+**The lowest break is therefore a minimum, and is costed as one.** A part
+needed once whose cheapest line starts at 100 is not an unpriced part: it is a
+part you buy 100 of. Refusing to price it said "nobody has quoted this" about
+something a vendor has quoted, and sent somebody chasing a quote already on
+file -- while the real fact, that this build has to buy 99 more than it uses,
+went unsaid. So a lowest break of 100 is read exactly as `moq: 100` would be:
+`bought` is 100, `outlay` is the hundred, `amortized` is the one, and
+`Costing.overbuy` counts the rest. See `_extend`.
+
+That leaves `moq:` worth writing only where the vendor's minimum DIFFERS from
+their lowest break -- a 250-piece minimum on a line that breaks at 100. Where
+they are the same number, writing it changes nothing and omitting it no longer
+costs you the price.
+
+**A minimum is recorded, and the cost is amortized.** `moq:` is a fact about
+the vendor and it is kept: you cannot buy three of something sold in
+hundreds. But charging the whole hundred to a build that uses three makes a BOM
+look wildly expensive, makes the same part get cheaper as the build gets
+bigger, and reports a pack size as though it were a design decision. So every
+priced line carries BOTH figures and each is labelled -- see `Priced`:
+
+  - **amortized** -- what this build uses, at the price you get for buying the
+    minimum. It is what a BOM is worth, and the number to compare two designs
+    on. This is `Costing.total`.
+  - **outlay** -- the whole minimum, because that is what the vendor will
+    sell. It is what a purchase order says, and what leaves the bank. This is
+    `Costing.outlay`, and `Costing.overbuy` is the difference.
+
+`each` is taken at the quantity actually BOUGHT. A minimum that pushes you onto
+a better break really does buy the material more cheaply, and amortizing at a
+price you did not pay would be wrong in the other direction.
+
+**Which vendor is cheapest is still decided by outlay**, not by the amortized
+share: a vendor with a hundred-piece minimum can quote the lowest each -- and
+so the lowest amortized cost -- and still be the wrong place to buy three from,
+because buying three there means buying a hundred.
 
 **`leadtime:` is what the vendor said, in their words.** `6 weeks`, `60-90
 days ARO`, `in stock`, `2-3 weeks, longer if they have to pour`. It is a string
@@ -161,7 +288,7 @@ from datetime import date
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from . import paths
+from . import partnum, paths
 
 DIRNAME = "quotes"
 SUFFIXES = (".yaml", ".yml", ".json")
@@ -325,6 +452,127 @@ def leadtime_days(text) -> Optional[int]:
     return int(math.ceil(total))
 
 
+class Priced(NamedTuple):
+    """
+    What one line costs, once the vendor's minimum has had its say.
+
+    **Two figures, because a minimum makes "what does it cost" two questions.**
+    A build needing 30 flails out of a 292-piece coil consumes thirty flails'
+    worth of material and writes a cheque for the coil. Reporting only the
+    cheque makes a BOM look wildly expensive and makes the same part look
+    cheaper in a bigger build, which is an artifact of the pack size rather
+    than anything about the design; reporting only the consumption hides that
+    you cannot actually spend that. So both travel together and each is
+    labelled.
+
+      - `amortized` is **this build's share**: what it uses, at the price you
+        get for buying the minimum. It is what a BOM costs and what belongs in
+        a comparison between two designs.
+      - `outlay` is **what leaves the bank**: the whole minimum, because that
+        is what the vendor will sell. It is what a purchase order says.
+
+    `each` is taken at the quantity actually BOUGHT, not at the quantity
+    needed. A minimum that pushes you up onto a better break really does buy
+    the material more cheaply, and amortizing at the price you did not pay
+    would be the wrong number in the other direction.
+    """
+
+    need: float        # what the build wants
+    bought: float      # what the vendor makes you buy -- `need` or the MOQ
+    each: float        # unit price at `bought`
+    amortized: float   # need * each -- this build's share
+    outlay: float      # bought * each -- what you actually spend
+
+    @property
+    def leftover(self) -> float:
+        """Material bought and not used by this build. Zero when none is."""
+        return max(0.0, self.bought - self.need)
+
+    @property
+    def forced(self) -> bool:
+        """Did the minimum decide the purchase, rather than the need?"""
+        return self.bought > self.need
+
+
+class FromStock(NamedTuple):
+    """
+    How a cut-to-length offer was worked out from a per-length stock quote.
+
+    Carried on the derived offer rather than written into its notes, because
+    every front end wants to say this differently and none of them should be
+    parsing a sentence back apart to do it. `describe` is the sentence.
+    """
+
+    stem: str        # the stock part number that was quoted -- SC-0298
+    unit: str        # the length its breaks are priced in -- 'ft', 'in', ...
+    per_piece: float  # how much of that unit goes into one piece of the variant
+
+    def describe(self) -> str:
+        return (f"derived from {self.stem} at {self.per_piece:g} "
+                f"{self.unit}/piece")
+
+
+def _at_break(breaks: list, qty: float) -> Optional[float]:
+    """
+    Price each at `qty`: the highest break at or below it, or None below all.
+
+    **A break is a floor, not a bracket**, and a quantity under the lowest one
+    is not priced rather than priced at the qty-1 figure -- see the module
+    docstring. One function, because a LOT is priced off its breaks in exactly
+    the way a part is priced off its own, and a second copy of this rule is a
+    second place for the floor to quietly turn into a bracket.
+    """
+    found = None
+    for q, p in breaks:
+        if qty >= q:
+            found = p
+    return found
+
+
+def _extend(breaks: list, moq: float, qty: float) -> Optional[Priced]:
+    """
+    `Priced` for `qty` off these breaks with this minimum, or None.
+
+    You cannot buy 3 of something with an MOQ of 25; you buy 25. Both figures
+    that follow from that come back, because they answer different questions
+    and neither is "the" cost -- see `Priced`.
+
+    **The lowest break is a minimum too, whether or not `moq:` says so.** A
+    line that starts at 100 is a line the vendor will not sell you 3 off, which
+    is the whole content of a minimum -- so it floors `bought` exactly as `moq`
+    does, and the two compose: the buy is whichever of the need, the stated
+    minimum and the lowest break is largest.
+
+    This is NOT the extrapolation the module docstring refuses. Extrapolating
+    would charge one piece at the hundred-off price and understate the build.
+    This charges the hundred, reports it as `outlay`, and amortizes only the
+    piece -- the same shape as an explicit `moq`, and the reason `Costing`
+    carries `overbuy` at all.
+
+    None only when there are no breaks, which is a line with no price on it.
+    """
+    floor = breaks[0][0] if breaks else 0.0
+    buy = max(float(qty), float(moq or 0), float(floor))
+    each = _at_break(breaks, buy)
+    if each is None:
+        return None
+    return Priced(float(qty), buy, each, float(qty) * each, buy * each)
+
+
+def _as_rev(rev) -> Optional[int]:
+    """
+    `5`, `"V5"`, `" v5 "` -> 5. None for anything that will not read as one.
+
+    None rather than a guess: what this decides is whether a price applies to
+    the drawing you are about to buy, and guessing there is guessing about
+    money.
+    """
+    try:
+        return int(str(rev).strip().lstrip("vV"))
+    except (TypeError, ValueError):
+        return None
+
+
 class Offer(NamedTuple):
     """One part on one quote. `vendor`, `currency` and `source` come from it."""
 
@@ -342,6 +590,19 @@ class Offer(NamedTuple):
     # nothing displayed it, which is the worst of both -- written down, and
     # invisible at the moment it decides which price applies.
     notes: str = ""
+    # `unit: ft` -- this line prices MATERIAL BY THE LENGTH, and the lengths cut
+    # from it derive their own offers. Empty on an ordinary line, which is
+    # every line that prices a thing you can count.
+    unit: str = ""
+    # Set only on an offer nothing wrote down: one `derive` computed from a
+    # stock line above. Never both -- a stock line has `unit` and no `stock`, a
+    # length cut from it has `stock` and no `unit`.
+    stock: Optional[FromStock] = None
+
+    @property
+    def derived(self) -> bool:
+        """Was this offer computed rather than typed? See `FromStock`."""
+        return self.stock is not None
 
     # Read straight through to the quote. Every caller that said `o.vendor`
     # before this existed still says it, and there is still exactly one place
@@ -401,17 +662,36 @@ class Offer(NamedTuple):
         Every offer names its revisions -- the loader refuses a part that does
         not -- so this is always a real check. A revision that will not parse
         is not one this offer claims: guessing would be guessing about money.
+
+        **Material priced by the length is the one exception, and it is not a
+        loophole.** A `unit:` line quotes raw stock by the foot, which was
+        never a price for one of our drawings: the revision of `SC-0298-18FT`
+        describes the cut, and the metal on the vendor's rack is the same metal
+        whichever revision of the cut we are on. So it supplies every revision
+        -- of the stock itself, and of every length cut from it -- and both
+        kinds of offer say on their face what they are, so this is visible
+        wherever the price is rather than being a quiet yes.
         """
+        if self.stock is not None or self.unit:
+            return True
         if not self.revisions:
             return False
-        try:
-            return int(str(rev).strip().lstrip("vV")) in self.revisions
-        except (TypeError, ValueError):
-            return False
+        got = _as_rev(rev)
+        return got is not None and got in self.revisions
 
     @property
     def supplies(self) -> str:
-        """"V4 V5" -- one phrasing, used by every front end."""
+        """
+        "V4 V5" -- one phrasing, used by every front end.
+
+        A stock line supplies lengths rather than revisions, and a length cut
+        from one supplies all of them; both say so here rather than showing the
+        blank an empty revision set would render as. See `covers`.
+        """
+        if self.stock is not None:
+            return "any revision"
+        if self.unit:
+            return f"by the {self.unit}"
         return " ".join(f"V{v}" for v in sorted(self.revisions or ()))
 
     def unit_price(self, qty: float) -> Optional[float]:
@@ -421,25 +701,179 @@ class Offer(NamedTuple):
         None rather than the qty-1 price: falling back would quietly answer a
         question the file does not answer.
         """
-        best = None
-        for q, p in self.breaks:
-            if qty >= q:
-                best = p
-        return best
+        return _at_break(self.breaks, qty)
 
-    def extended(self, qty: float) -> Optional[tuple]:
+    def extended(self, qty: float) -> Optional["Priced"]:
         """
-        (quantity actually bought, total) at `qty`, honouring the minimum.
+        What `qty` of this costs, as a `Priced`. None only if it has no breaks.
 
-        You cannot buy 3 of something with an MOQ of 25; you buy 25. Returning
-        the bought quantity as well as the total is what makes that visible
-        instead of a total that looks 8x too big for no stated reason.
+        You cannot buy 3 of something with an MOQ of 25; you buy 25 -- and a
+        line whose lowest break is 25 says the same thing without the `moq:`,
+        so it is read the same way. Both numbers that follow from that are
+        returned, because they answer different questions and neither is "the"
+        cost -- see `Priced` and `_extend`.
         """
-        buy = max(float(qty), float(self.moq or 0) or float(qty))
-        each = self.unit_price(buy)
-        if each is None:
-            return None
-        return buy, buy * each
+        return _extend(self.breaks, self.moq, qty)
+
+
+class LotItem(NamedTuple):
+    """
+    One part inside a lot: how many of it per set, and which revisions it is.
+
+    `rev` is here rather than on the lot for the same reason it is on the part
+    rather than on the quote: the vendor priced the drawings you sent, and
+    which drawing each line was for is a fact about that line. A set quoted
+    against V5 of one part and V3 of another is an ordinary thing for a set to
+    be.
+    """
+
+    pn: str
+    qty: float               # how many of `pn` in ONE set
+    revisions: frozenset     # what this line is a price for
+
+    def covers(self, rev) -> bool:
+        """
+        Does this line supply revision `rev`?
+
+        `rev=None` is covered, matching `sort_offers`: an unknown revision is
+        not grounds for throwing a price away, and a BOM line that never
+        pinned one is asking about the part rather than about a drawing.
+        """
+        if rev is None:
+            return True
+        got = _as_rev(rev)
+        return got is not None and got in (self.revisions or ())
+
+    @property
+    def supplies(self) -> str:
+        """"V4 V5" -- one phrasing, as on `Offer`."""
+        return " ".join(f"V{v}" for v in sorted(self.revisions or ()))
+
+    @property
+    def label(self) -> str:
+        revs = sorted(self.revisions or ())
+        return f"{self.pn}.V{revs[0]}" if len(revs) == 1 else self.pn
+
+
+class Lot(NamedTuple):
+    """
+    One price for SEVERAL parts at once: a set, a kit, a box, a panel.
+
+    **The price is for the set and cannot be taken apart.** A vendor who says
+    "two of these, three of those and one of the other, 120.00" has given you
+    one number, and splitting it into three per-part numbers -- by weight, by
+    piece count, by any rule at all -- would put three figures nobody quoted
+    into a costing and let them go on to price builds that never buy the set.
+    So a lot is stored as what it is, and `choose_lots` decides whole sets
+    against the ordinary per-part quotes.
+
+    `breaks` and `moq` are counted in SETS. Everything else reads through to
+    the quote, exactly as on `Offer`, so there is still one place a vendor, a
+    currency or a date is stored.
+    """
+
+    name: str                # what the vendor calls it, or ""
+    sku: str
+    items: tuple             # (LotItem, ...) -- what one set contains
+    breaks: list             # [(sets, price-per-set)] ascending
+    moq: float               # in SETS
+    leadtime: str            # the lot's own words, or the quote's
+    quote: Quote
+    notes: str = ""
+    url: str = ""
+
+    # Read straight through to the quote, as `Offer` does: one document, one
+    # place each of its facts is stored.
+    @property
+    def vendor(self) -> str:
+        return self.quote.vendor
+
+    @property
+    def currency(self) -> str:
+        return self.quote.currency
+
+    @property
+    def source(self) -> str:
+        return self.quote.source
+
+    @property
+    def lead(self) -> str:
+        """What the vendor said, verbatim -- "3 weeks", or ""."""
+        return self.leadtime
+
+    @property
+    def lead_days(self) -> Optional[int]:
+        """`leadtime` read as calendar days, or None. See `Offer.lead_days`."""
+        return leadtime_days(self.leadtime)
+
+    @property
+    def pns(self) -> frozenset:
+        return frozenset(i.pn for i in self.items)
+
+    @property
+    def label(self) -> str:
+        """
+        What a report calls this set.
+
+        The vendor's name for it when they gave one, because that is what you
+        will say on the phone. Otherwise the parts themselves, which is the
+        only other honest identifier a set has -- inventing "lot #2" would
+        name it after its position in a file, and that moves.
+        """
+        if self.name:
+            return self.name
+        pns = [i.pn for i in self.items]
+        shown = " + ".join(pns[:3])
+        return shown if len(pns) < 4 else f"{shown} +{len(pns) - 3}"
+
+    @property
+    def identity(self) -> tuple:
+        """
+        What makes two lots the SAME set, for deciding which quote superseded
+        which.
+
+        The vendor's own name or SKU where there is one -- a requote of "panel
+        kit" is a requote of the panel kit. Failing that, the contents: two
+        undescribed sets holding the same parts in the same numbers are the
+        same offer priced twice, and two holding different parts are two
+        different things however similar the vendors' emails looked.
+        """
+        named = (self.sku or self.name).strip().lower()
+        if named:
+            return (self.vendor, named)
+        return (self.vendor, frozenset((i.pn, i.qty) for i in self.items))
+
+    def qty_of(self, pn: str) -> float:
+        """How many of `pn` in one set. Zero if the set does not hold it."""
+        return sum(i.qty for i in self.items if i.pn == pn)
+
+    def item(self, pn: str) -> Optional[LotItem]:
+        return next((i for i in self.items if i.pn == pn), None)
+
+    def covers(self, pn: str, rev=None) -> bool:
+        """Does this set supply that revision of that part?"""
+        return any(i.pn == pn and i.covers(rev) for i in self.items)
+
+    def unit_price(self, sets: float) -> Optional[float]:
+        """Price per SET at `sets` sets, or None below the lowest break."""
+        return _at_break(self.breaks, sets)
+
+    def extended(self, sets: float) -> Optional[Priced]:
+        """
+        What `sets` sets cost, as a `Priced` counted in SETS.
+
+        **A set is consumed as a set.** `need` is the number of sets the build
+        needs and `amortized` is that many at the price paid -- the pieces
+        inside a set the build does not use are reported as leftover pieces by
+        `LotLine` rather than amortized away, because there is no honest
+        fraction of a set to charge a build for. `bought` and `outlay` still
+        answer the other question, as everywhere else here.
+        """
+        return _extend(self.breaks, self.moq, sets)
+
+    def describe(self) -> str:
+        """"2x SC-0155.V5 + 3x SC-0160 + 1x SC-0161.V1" -- what is in a set."""
+        return " + ".join(f"{i.qty:g}x {i.label}" for i in self.items)
 
 
 def quotes_dir() -> Path:
@@ -471,6 +905,39 @@ def _norm_breaks(raw, where: str) -> list:
         out.append((q, p))
     out.sort()
     return out
+
+
+def _norm_unit(raw, where: str) -> str:
+    """
+    `unit: ft` -> "ft". Absent means "", which is an ordinary counted part.
+
+    The units are exactly the ones a part number can end in -- IN, MM, CM, FT
+    -- because the whole point is that `SC-0298-18FT` and a `unit:` line for
+    `SC-0298` have to be talking about the same measurement. `partnum.FEET_PER`
+    is the authority for both, so there is no second table to disagree with it.
+
+    Anything else is refused rather than ignored: a quote that says `unit:
+    each` looks like it has been thought about, and a line whose unit the
+    loader drops would go on quietly pricing per piece while reading as per
+    length.
+    """
+    if raw in (None, ""):
+        return ""
+    u = str(raw).strip().lower().rstrip(".")
+    # `feet`, `inches` -- the plural is what a person types, and refusing it
+    # would be the format scoring a point off the reader.
+    u = {"feet": "ft", "foot": "ft", "inch": "in", "inches": "in",
+         "centimeter": "cm", "centimetre": "cm", "millimeter": "mm",
+         "millimetre": "mm", "meter": "m", "metre": "m", "meters": "m",
+         "metres": "m"}.get(u, u)
+    if u.upper() not in partnum.FEET_PER:
+        known = ", ".join(sorted(k.lower() for k in partnum.FEET_PER))
+        raise ValueError(
+            f"{where}: `unit` is {raw!r}; it must be one of {known} -- a length, "
+            "because `unit:` means this line prices raw stock BY THE LENGTH and "
+            "the lengths cut from it are named `-18FT`, `-30IN` and so on. Leave "
+            "it out for a part you buy by the piece.")
+    return u
 
 
 def _norm_revisions(spec: dict, where: str):
@@ -611,17 +1078,95 @@ def _norm_kind(raw, where: str) -> str:
     return k
 
 
+def _norm_lot(spec, where: str, quote: Quote, base_url: str) -> Lot:
+    """
+    One entry under `lots:` -> a `Lot`. Raises with a message naming the quote.
+
+    The keys are the ones a part line already uses and they mean the same
+    things, counted in SETS: `breaks`, `moq`, `leadtime`, `notes`, `sku`. What
+    is new is `contents:`, a mapping of part number to `{rev, qty}` -- the
+    same `rev` a part line carries, because the vendor priced particular
+    drawings, and a `qty` because that is what makes a set a set.
+
+    `parts:` inside a lot is refused rather than read as `contents:`. The two
+    would be one key with two spellings, and the whole file format is built on
+    a key meaning one thing.
+    """
+    if not isinstance(spec, dict):
+        raise ValueError(f"{where}: a lot is a mapping with `contents` and "
+                         "`breaks` -- what is in one set, and what a set costs")
+    if spec.get("parts") is not None and spec.get("contents") is None:
+        raise ValueError(
+            f"{where}: a lot lists its `contents`, not its `parts` -- the key "
+            "differs from the quote's own `parts:` because these are not "
+            "separately priced lines, they are what one set holds: "
+            "`contents: {SC-0155: {rev: 5, qty: 2}}`")
+    contents = spec.get("contents")
+    if not isinstance(contents, dict) or not contents:
+        raise ValueError(
+            f"{where}: `contents` must be a mapping of part number to "
+            "`{rev, qty}` -- what one set holds. A lot exists to price several "
+            "parts with one number, so it has to say which and how many.")
+    items = []
+    for pn, entry in contents.items():
+        seat = f"{where}:{pn}"
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"{seat}: must be a mapping with `qty` and `rev` -- how many of "
+                "this part are in one set, and which revision the set is a "
+                "price for")
+        if entry.get("unit") not in (None, ""):
+            raise ValueError(
+                f"{seat}: `unit` in a lot. A lot is a fixed set of countable "
+                "pieces; material by the length is priced by the length, as "
+                "its own `parts:` line with `unit:` on it.")
+        if entry.get("breaks") is not None or entry.get("price") is not None:
+            raise ValueError(
+                f"{seat}: a price inside a lot. The lot's `breaks` are the "
+                "price and they are for the whole set -- that is what makes it "
+                "a lot rather than several ordinary lines. Quote this part "
+                "separately under `parts:` if the vendor priced it on its own "
+                "as well.")
+        try:
+            qty = float(entry.get("qty"))
+        except (TypeError, ValueError):
+            raise ValueError(f"{seat}: needs a `qty` -- how many of it are in "
+                             f"one set, got {entry.get('qty')!r}") from None
+        if qty <= 0:
+            raise ValueError(f"{seat}: `qty` must be positive, got {qty:g}")
+        items.append(LotItem(str(pn), qty, _norm_revisions(entry, seat)))
+    return Lot(
+        name=" ".join(str(spec.get("name") or "").split()),
+        sku=str(spec.get("sku") or ""),
+        items=tuple(items),
+        breaks=_norm_breaks(spec.get("breaks"), where),
+        moq=float(spec.get("moq") or 0),
+        leadtime=_norm_lead(spec, where, quote.leadtime),
+        quote=quote,
+        notes=str(spec.get("notes") or ""),
+        url=str(spec.get("url") or base_url),
+    )
+
+
 def load(directory: Optional[Path] = None) -> tuple:
     """
-    ({pn: [Offer, ...]}, [problem, ...]).
+    ({pn: [Offer, ...]}, [Lot, ...], [problem, ...]).
 
     Problems are returned rather than raised so one bad file does not hide
     every good one -- but they are returned, not swallowed: every caller prints
     them, because a costing run that quietly ignored a quote file is a costing
     run you cannot trust.
+
+    **The lots come back beside the offers rather than inside them**, because
+    they are not offers: an offer is a price for a part and the dict is keyed
+    by part number, while a lot is one price for several parts and belongs
+    under no single key. Widening the return value breaks every caller loudly,
+    which is the point -- a front end that silently went on unpacking two
+    values would be one that silently stopped pricing sets.
     """
     d = directory or quotes_dir()
     offers: dict = {}
+    lots: list = []
     problems: list = []
     if not d.is_dir():
         # An empty `quotes/` and a project whose prices are all sitting in a
@@ -633,14 +1178,15 @@ def load(directory: Optional[Path] = None) -> tuple:
                 f"{LEGACY_DIRNAME}/ is not read any more -- the directory is "
                 f"`{DIRNAME}/` and each file in it is a LIST of quotes. Nothing "
                 "in it is being priced until it moves.")
-        return offers, problems
+        return offers, lots, problems
 
     for f in quote_files(d):
-        found, probs = read_quotes(f.read_text(encoding="utf-8"), f.name)
+        found, sets, probs = read_quotes(f.read_text(encoding="utf-8"), f.name)
         problems.extend(probs)
+        lots.extend(sets)
         for o in found:
             offers.setdefault(o.pn, []).append(o)
-    return offers, problems
+    return offers, lots, problems
 
 
 def quote_files(directory: Optional[Path] = None) -> list:
@@ -751,7 +1297,7 @@ def _quote_of(doc: dict, name: str, pos: int, of: int) -> Quote:
 
 def read_quotes(text: str, name: str) -> tuple:
     """
-    ([Offer, ...], [problem, ...]) for one FILE of quotes, from its text.
+    ([Offer, ...], [Lot, ...], [problem, ...]) for one FILE of quotes.
 
     Split out of `load` so that **an editor validates quotes with the code
     that prices from them**, not with a second reading of the same rules. A
@@ -769,23 +1315,30 @@ def read_quotes(text: str, name: str) -> tuple:
     """
     data, bad = _parse(text, name)
     if bad:
-        return [], [bad]
+        return [], [], [bad]
     if isinstance(data, dict):
-        return [], [f"{name}: a quote file is a LIST of quotes now, not one "
+        return [], [], [f"{name}: a quote file is a LIST of quotes now, not one "
                     "quote with a header. Put `- ` in front of the first key "
                     "and indent the rest of the quote under it; a vendor, a "
                     "date and a currency belong to a quote, not to a file. "
                     "Several quotes are several items in that list."]
     if not isinstance(data, list) or not data:
-        return [], [f"{name}: needs a non-empty list of quotes, each with a "
-                    "`parts:` mapping keyed by part number"]
+        return [], [], [f"{name}: needs a non-empty list of quotes, each with a "
+                        "`parts:` mapping keyed by part number"]
 
-    found, problems = [], []
+    found, lots, problems = [], [], []
     for pos, doc in enumerate(data, 1):
         seat = name if len(data) < 2 else f"{name} #{pos}"
-        if not isinstance(doc, dict) or not isinstance(doc.get("parts"), dict):
+        # `parts:` OR `lots:`. A quote that is nothing but a set price is a
+        # real document -- a vendor quoting a kit and nothing else -- and
+        # demanding an empty `parts:` beside it would be the format asking for
+        # a lie to satisfy a check.
+        if not isinstance(doc, dict) or not (
+                isinstance(doc.get("parts"), dict)
+                or doc.get("lots") is not None):
             problems.append(f"{seat}: every item is a quote and needs its own "
-                            "`parts:` mapping keyed by part number")
+                            "`parts:` mapping keyed by part number, or a "
+                            "`lots:` list of sets priced as sets")
             continue
         try:
             quote = _quote_of(doc, name, pos, len(data))
@@ -804,19 +1357,34 @@ def read_quotes(text: str, name: str) -> tuple:
                             "settled")
             continue
         base_url = str(doc.get("url") or "")
-        for pn, spec in doc["parts"].items():
+        for pn, spec in (doc.get("parts") or {}).items():
             where = f"{label}:{pn}"
             if not isinstance(spec, dict):
                 problems.append(f"{where}: must be a mapping")
                 continue
             try:
                 breaks = _norm_breaks(spec.get("breaks"), where)
+                # `unit:` and `rev:` are the two ways a line says what it is a
+                # price FOR, and they are alternatives rather than a pair. One
+                # names our drawing; the other says the line is not about our
+                # drawing at all, it is about material by the length. A line
+                # carrying both would be claiming both, and which one won would
+                # decide whether a cut length gets priced.
+                unit = _norm_unit(spec.get("unit"), where)
+                if unit and spec.get("rev") not in (None, ""):
+                    raise ValueError(
+                        f"{where}: both `unit: {unit}` and `rev`. A `unit:` line "
+                        "prices raw stock by the length, and the lengths cut "
+                        "from it derive their price from it whatever revision "
+                        "the cut is on -- the metal is the same metal. Drop the "
+                        "`rev` here, or drop the `unit` and quote this as an "
+                        "ordinary part you buy by the piece.")
                 # The revision is the part's own and only the part's: a
                 # quote-level default is how a line gets priced at a revision
                 # nobody wrote down for it. The lead time still falls back to
                 # the quote's, because that one really is a property of the
                 # document -- it is how long THEY take.
-                revisions = _norm_revisions(spec, where)
+                revisions = None if unit else _norm_revisions(spec, where)
                 lead = _norm_lead(spec, where, quote.leadtime)
             except ValueError as exc:
                 problems.append(str(exc))
@@ -831,8 +1399,140 @@ def read_quotes(text: str, name: str) -> tuple:
                 quote=quote,
                 revisions=revisions,
                 notes=str(spec.get("notes") or ""),
+                unit=unit,
             ))
-    return found, problems
+
+        # Sets, after the parts, and each refused on its own: a lot whose
+        # contents will not read must not take the quote's ordinary lines down
+        # with it.
+        raw_lots = doc.get("lots")
+        if isinstance(raw_lots, dict):
+            problems.append(
+                f"{label}: `lots:` is a LIST of sets, not a mapping. A set is "
+                "not identified by a key -- it is identified by what is in it, "
+                "and a `name:` is optional. Put `- ` in front of each one.")
+            raw_lots = None
+        elif raw_lots is not None and not isinstance(raw_lots, list):
+            problems.append(f"{label}: `lots:` must be a list of sets, each "
+                            "with `contents` and `breaks`")
+            raw_lots = None
+        for i, spec in enumerate(raw_lots or [], 1):
+            # Named where you would go and look: the quote, then the vendor's
+            # own name for the set if it has one, and its position only when it
+            # does not.
+            given = isinstance(spec, dict) and str(spec.get("name") or "").strip()
+            where = f"{label}:lot {given or i}"
+            try:
+                lots.append(_norm_lot(spec, where, quote, base_url))
+            except ValueError as exc:
+                problems.append(str(exc))
+    return found, lots, problems
+
+
+def derive(offers: dict, pn: str, config=None) -> list:
+    """
+    The offers `pn` gets from a per-length quote on the stock it is cut from.
+
+    `SC-0298-18FT` is eighteen feet of `SC-0298` -- the part number says so,
+    and `partnum.length_of` is the one place that convention is read. If
+    `SC-0298` has been quoted with `unit: ft`, every length cut from it has a
+    price, and this is where it comes from.
+
+    `config` is the part's SolidWorks configuration, for the parts that carry
+    their cut only there -- `SC-0245` with `config: SC-0245-12FT`. Then the
+    stock and the cut share one part number, and the per-length line under it
+    is a price for the material rather than for the piece; `offers_for` is
+    where that distinction is kept.
+
+    **The conversion is from per-length to per-piece, and it keeps the shape of
+    the quote.** A break of `100 ft @ 3.55` against an 18 ft piece becomes
+    `5.56 pieces @ 63.90` -- the same deal, counted in the thing the BOM
+    counts. That fractional quantity is not a rounding error waiting to happen:
+    `unit_price` takes the highest break at or below the quantity, so six
+    pieces is 108 ft, which really does clear a 100 ft break, and five pieces
+    is 90 ft, which really does not.
+
+    The minimum converts the same way and is deliberately not rounded up to a
+    whole piece. A 100 ft minimum is 100 ft of material whatever you cut out of
+    it; charging for six 18 ft pieces would invent nine feet nobody is buying.
+
+    Empty for anything that is not a length variant, and for a length variant
+    whose stock nobody quoted by the length. A stock quote that prices the stem
+    by the PIECE is not a source here -- it is an ordinary offer for an
+    ordinary part, and cutting it up is not something a price can be assumed to
+    survive.
+    """
+    cut = partnum.length_of(pn, config)
+    if cut is None:
+        return []
+    out = []
+    for o in offers.get(cut.pn, []):
+        if not o.unit:
+            continue
+        # `cut.qty` is feet, always -- that is what `parse_length_variant`
+        # normalizes to. Back into whatever the quote priced in, so a per-inch
+        # quote and a per-foot quote both come out right.
+        per_piece = cut.qty / partnum.FEET_PER[o.unit.upper()]
+        if per_piece <= 0:
+            continue
+        out.append(o._replace(
+            pn=pn,
+            breaks=[(q / per_piece, p * per_piece) for q, p in o.breaks],
+            moq=(o.moq or 0) / per_piece,
+            revisions=None,
+            unit="",
+            stock=FromStock(cut.pn, o.unit, per_piece),
+        ))
+    return out
+
+
+def offers_for(offers: dict, pn: str, config=None) -> list:
+    """
+    Every offer that is a candidate price for `pn`, written down or derived.
+
+    The one place the two kinds are put together, so nothing downstream has to
+    remember that cut-to-length exists. A vendor who quoted the cut piece and a
+    vendor who quoted the stock it comes from are both offering to sell you the
+    part, and `sort_offers` and `best` rank them against each other on the
+    ordinary rules.
+
+    A quote for the cut piece does not suppress the derived one. Which is
+    cheaper is a real question -- pre-cut costs money and so does the offcut --
+    and answering it is what `best` is for.
+
+    **The one thing that IS suppressed** is a per-length line on a part whose
+    own config says it is a cut length. `SC-0245` is both the stock number and
+    the number of the twelve-foot rope cut from it, so the `unit: ft` line
+    under it prices a foot of material, not the rope -- and returning it
+    alongside the derived offer would put two prices with different units on
+    one part and let `best` pick the smaller. It is the same fact twice, and
+    the derived one is the one measured in what a BOM counts.
+    """
+    direct = list(offers.get(pn, []))
+    cut = partnum.length_of(pn, config)
+    if cut is not None and cut.pn == pn:
+        direct = [o for o in direct if not o.unit]
+    return direct + derive(offers, pn, config)
+
+
+def derivable(offers: dict, pns, configs=None) -> set:
+    """
+    Which of `pns` are cut-to-length parts a stock quote already prices.
+
+    `offers` is keyed by what somebody typed, so a length variant priced
+    entirely out of its stock is not a key in it -- which is right for "what
+    quotes have we got" and wrong for "what can we buy". A page answering the
+    second question has to ask this rather than testing `pn in offers`:
+    reporting `SC-0298-18FT` as unquoted when the metal it is cut from has a
+    price on file sends somebody chasing a quote that is already there.
+
+    The part numbers come from the caller because they are not in the quotes.
+    Nothing on file lists which lengths exist -- the vault does, and `configs`
+    is `{pn: configuration}` for the parts whose cut is recorded only there.
+    """
+    cfg = configs or {}
+    return {pn for pn in pns
+            if pn not in offers and derive(offers, pn, cfg.get(pn))}
 
 
 class Sorted(NamedTuple):
@@ -849,7 +1549,8 @@ class Sorted(NamedTuple):
                     or self.superseded or self.future)
 
 
-def sort_offers(offers: dict, pn: str, rev=None, as_of: Optional[date] = None) -> Sorted:
+def sort_offers(offers: dict, pn: str, rev=None, as_of: Optional[date] = None,
+                config=None) -> Sorted:
     """
     Every offer for `pn`, split by whether it is a price today and why not.
 
@@ -882,10 +1583,16 @@ def sort_offers(offers: dict, pn: str, rev=None, as_of: Optional[date] = None) -
 
     `rev=None` skips the first filter -- an unknown revision is not grounds
     for discarding every quote on file.
+
+    **Cut-to-length parts get their derived offers here**, through
+    `offers_for`, so a length cut from quoted stock is priced, classified and
+    explained by exactly the same rules as everything else. Putting it at this
+    one choke point is what keeps `best`, `cost` and every page from each
+    needing to know that stock exists.
     """
     day = as_of or date.today()
     live, other_rev, expired, future = [], [], [], []
-    for o in offers.get(pn, []):
+    for o in offers_for(offers, pn, config):
         if rev is not None and not o.covers(rev):
             other_rev.append(o)
         elif o.quote.expired_on(day):
@@ -903,9 +1610,13 @@ def sort_offers(offers: dict, pn: str, rev=None, as_of: Optional[date] = None) -
     # Newest quote per thing-you-can-buy wins; the rest are history, not
     # competition. Keyed by vendor AND sku, so a vendor selling two variants of
     # one part number offers two prices rather than one price and one ghost.
+    # Buying the piece cut and buying the stock to cut it are two things even
+    # from one vendor at one SKU, so the derivation is part of the key -- a
+    # newer stock price must not supersede a quote for the finished length,
+    # which is a different transaction with a different amount of work in it.
     newest: dict = {}
     for o in live:
-        key = (o.vendor, o.sku)
+        key = (o.vendor, o.sku, o.stock is not None)
         cur = newest.get(key)
         if cur is None or _issued_key(o) > _issued_key(cur):
             newest[key] = o
@@ -917,9 +1628,9 @@ def sort_offers(offers: dict, pn: str, rev=None, as_of: Optional[date] = None) -
     return Sorted(kept, other_rev, expired, superseded, future)
 
 
-def _issued_key(o: Offer) -> tuple:
+def _issued_key(o) -> tuple:
     """
-    Sort key for "which quote is newer".
+    Sort key for "which quote is newer" -- for an `Offer` or a `Lot`.
 
     An undated quote sorts oldest -- `(0, ...)` against `(1, date)` -- so a
     dated quote always supersedes one that does not say. Between two undated
@@ -957,44 +1668,371 @@ def _lead_key(o: Offer) -> tuple:
     return (o.lead_days, o.pn, o.source, o.quote.pos)
 
 
-def supplying(offers: dict, pn: str, rev=None, as_of: Optional[date] = None) -> list:
+def supplying(offers: dict, pn: str, rev=None, as_of: Optional[date] = None,
+              config=None) -> list:
     """The offers that are actually a price: `sort_offers(...).live`."""
-    return sort_offers(offers, pn, rev, as_of).live
+    return sort_offers(offers, pn, rev, as_of, config).live
 
 
-def best(offers: dict, pn: str, qty: float, rev=None, as_of: Optional[date] = None):
+def best(offers: dict, pn: str, qty: float, rev=None, as_of: Optional[date] = None,
+         config=None):
     """
-    (Offer, bought qty, total) for the cheapest vendor at `qty`, or None.
+    (Offer, Priced) for the cheapest vendor at `qty`, or None.
 
-    Cheapest by TOTAL, not by unit price: a vendor with a 100-piece minimum can
-    quote the lowest each and still be the wrong answer for a build of three.
+    **Cheapest by OUTLAY, not by amortized share and not by unit price.** This
+    is the "who do we buy from" question, and the answer is decided by what you
+    would actually spend: a vendor with a 100-piece minimum can quote the
+    lowest each -- and the lowest amortized cost with it -- and still be the
+    wrong place to buy three from, because buying three means buying a hundred.
+    Ranking on the amortized figure would pick them every time and never
+    mention the hundred.
 
     Only among quotes that are a price -- right revision, in date, and not
     replaced by a later quote from the same vendor. Cheapest is a meaningless
     ranking over a set that includes numbers nobody will honour.
     """
     found = None
-    for o in supplying(offers, pn, rev, as_of):
+    for o in supplying(offers, pn, rev, as_of, config):
         ext = o.extended(qty)
         if ext is None:
             continue
-        if found is None or ext[1] < found[2]:
-            found = (o, ext[0], ext[1])
+        if found is None or ext.outlay < found[1].outlay:
+            found = (o, ext)
     return found
 
 
+def sort_lots(lots, pn: Optional[str] = None, rev=None,
+              as_of: Optional[date] = None) -> Sorted:
+    """
+    Every lot, split by whether it is a price today and why not -- as
+    `sort_offers` does for parts, by the same rules and in the same order.
+
+    `pn` narrows it to the sets that hold that part, which is what a part page
+    asks; without it, every set on file, which is what a quote page asks.
+
+    **Superseding keys on what the vendor calls the set** -- its `sku`, or its
+    `name` -- and on its contents when they called it nothing. A vendor
+    requoting "panel kit" in August has replaced their July price for the panel
+    kit; a second set holding different parts is a different thing to buy,
+    however similar the two emails looked. See `Lot.identity`.
+    """
+    day = as_of or date.today()
+    live, other_rev, expired, future = [], [], [], []
+    for lot in lots or ():
+        if pn is not None and pn not in lot.pns:
+            continue
+        if pn is not None and rev is not None and not lot.covers(pn, rev):
+            other_rev.append(lot)
+        elif lot.quote.expired_on(day):
+            expired.append(lot)
+        elif not lot.quote.live_on(day):
+            future.append(lot)
+        else:
+            live.append(lot)
+    newest: dict = {}
+    for lot in live:
+        cur = newest.get(lot.identity)
+        if cur is None or _issued_key(lot) > _issued_key(cur):
+            newest[lot.identity] = lot
+    wins = {id(lot) for lot in newest.values()}
+    return Sorted([x for x in live if id(x) in wins], other_rev, expired,
+                  [x for x in live if id(x) not in wins], future)
+
+
+def lots_for(lots, pn: str, rev=None, as_of: Optional[date] = None) -> list:
+    """The sets that are actually a price for `pn`: `sort_lots(...).live`."""
+    return sort_lots(lots, pn, rev, as_of).live
+
+
+class LotLine(NamedTuple):
+    """
+    One set, bought a whole number of times, and what that covered.
+
+    The counterpart of `Line`, and deliberately not a `Line`: a line is one
+    part at one price, and the whole point of a lot is that neither of those is
+    what happened. What it does share is the pair of figures -- `total`
+    amortizes and `outlay` does not -- because a minimum on a set means exactly
+    what a minimum on a part means. See `Priced`.
+
+    **A set is consumed as a set**, so `total` is the sets the build needs at
+    the price paid rather than some fraction of them. The pieces inside those
+    sets that the build does not use are `spare`, reported as the pieces they
+    are: there is no honest way to charge a build for two thirds of a kit.
+    """
+
+    lot: Lot
+    count: float      # sets this build needs
+    bought: float     # sets you have to buy -- `count` or the lot's minimum
+    each: float       # price per set, at `bought`
+    total: float      # count * each -- this build's share
+    outlay: float     # bought * each -- what leaves the bank
+    supplied: tuple   # ((pn, rev, qty), ...) -- the rows this covered
+    spare: tuple = ()     # ((pn, qty), ...) -- pieces in the sets nothing uses
+    saved: float = 0.0    # outlay it took off the build, against buying loose
+    closed: tuple = ()    # rows it prices that nothing else priced at all
+
+    @property
+    def label(self) -> str:
+        return self.lot.label
+
+    @property
+    def vendor(self) -> str:
+        return self.lot.vendor
+
+    @property
+    def forced(self) -> bool:
+        """Did the lot's minimum decide how many sets, rather than the need?"""
+        return self.bought > self.count
+
+    @property
+    def leftover(self) -> float:
+        """Whole sets bought and not needed, when a minimum forced them."""
+        return max(0.0, self.bought - self.count)
+
+    def describe(self) -> str:
+        """"2 x bracket set -- 4x SC-0155, 6x SC-0160, 2x SC-0161"."""
+        got = ", ".join(f"{q:g}x {pn}" for pn, _rev, q in self.supplied)
+        return f"{self.count:g} x {self.label} -- {got}"
+
+
+# How many whole-set counts get costed before the search stops being exhaustive
+# and looks only at the boundaries and the price breaks. A build wanting four
+# hundred of one set is not a build whose answer turns on the four hundred and
+# first, and the cap is here so a big BOM cannot quietly become slow.
+_LOT_SCAN = 400
+
+
+def _loose(key: tuple, qty: float, offers: dict, day: date,
+           configs: Optional[dict]):
+    """
+    (outlay, amortized) for buying `qty` of one BOM row the ordinary way.
+
+    None when nothing prices it, which is a real answer here rather than a
+    failure: it is how a set gets told that it is the only thing on file that
+    can supply a part.
+    """
+    pn, rev = key
+    got = best(offers, pn, qty, rev, day, (configs or {}).get(pn))
+    return None if got is None else (got[1].outlay, got[1].amortized)
+
+
+def _plan_lot(lot: Lot, needs: dict, offers: dict, day: date,
+              configs: Optional[dict]) -> Optional[LotLine]:
+    """
+    The best whole number of `lot` to buy against `needs`, or None for none.
+
+    None means the set is not a price for this build, and it means that for
+    exactly the two reasons the module docstring gives: the build does not want
+    everything in the set, or buying sets is not cheaper than buying the parts.
+
+    **Every whole count is costed, not a formula.** One set with the shortfall
+    bought loose, two sets with the surplus left over, and each count in
+    between -- because which is cheaper depends on the vendor's breaks and on
+    the loose prices, and a rule that picked without looking would be deciding
+    by principle a question that is arithmetic. `_LOT_SCAN` caps the scan at
+    the boundaries and the breaks for a build big enough that it cannot matter.
+
+    Ranked by (gaps, outlay), in that order. Money decides it, as it does in
+    `best` -- except that a set which prices a part nothing else prices is not
+    competing on money at all: without it the build cannot be bought.
+    """
+    # Which BOM rows each part of the set could supply. A part of the set that
+    # this build does not want, at a revision the set covers, means the set is
+    # not a price for this build -- see the module docstring.
+    rows: dict = {}
+    for item in lot.items:
+        matched = [(k, q) for k, q in sorted(needs.items(), key=lambda kv: str(kv[0]))
+                   if k[0] == item.pn and q > 1e-9 and item.covers(k[1])]
+        if not matched:
+            return None
+        rows.setdefault(item.pn, []).extend(matched)
+    per = {pn: lot.qty_of(pn) for pn in rows}
+    want = {pn: sum(q for _k, q in rs) for pn, rs in rows.items()}
+    cover = max(int(math.ceil(want[pn] / per[pn])) for pn in rows)
+    if cover < 1:
+        return None
+
+    # What you can BUY, in sets: never fewer than the vendor's minimum, and
+    # never more than covers the build -- past that another set adds money and
+    # no parts. The minimum wins where it is the larger, and then the sets it
+    # forces past `cover` are leftover, which is what a minimum always is.
+    low = max(1, int(math.ceil(lot.moq or 0)) or 1)
+    high = max(cover, low)
+    if high - low < _LOT_SCAN:
+        counts = range(low, high + 1)
+    else:
+        counts = sorted({low, high}
+                        | {int(math.ceil(q)) for q, _p in lot.breaks
+                           if low <= q <= high})
+
+    # What these rows cost with no set at all: the bar it has to beat, and the
+    # list of rows nothing else on file can supply.
+    keys = _rows_keys(rows)
+    base = {k: _loose(k, needs[k], offers, day, configs) for k in keys}
+    base_gaps = sum(1 for v in base.values() if v is None)
+    base_outlay = sum(v[0] for v in base.values() if v is not None)
+
+    plan = None
+    winning = (base_gaps, base_outlay)
+    for n in counts:
+        each = lot.unit_price(n)
+        if each is None:        # under the lowest break -- they will not sell it
+            continue
+        # `n` is what you buy; what the build CONSUMES is capped at the count
+        # that covers it, so a minimum that forces a sixth set does not make
+        # the build's share pretend to be six. See `Priced`.
+        count = min(n, cover)
+        have = {pn: n * per[pn] for pn in rows}
+        supplied, gaps, extra, closed = [], 0, 0.0, []
+        for pn, rs in rows.items():
+            left = have[pn]
+            for key, qty in rs:
+                take = min(qty, left)
+                left -= take
+                if take > 1e-9:
+                    supplied.append((key[0], key[1], take))
+                short = qty - take
+                if short > 1e-9:
+                    # The shortfall is priced at ITS quantity, not at the row's:
+                    # two left over after a set may fall under a break the
+                    # whole row cleared, and pretending otherwise would cost
+                    # the build at a price the vendor is not offering.
+                    loose = _loose(key, short, offers, day, configs)
+                    if loose is None:
+                        gaps += 1
+                    else:
+                        extra += loose[0]
+                elif base[key] is None:
+                    closed.append(key)
+        spare = tuple((pn, have[pn] - want[pn]) for pn in rows
+                      if have[pn] - want[pn] > 1e-9)
+        rank = (gaps, n * each + extra)
+        if rank < winning:
+            winning = rank
+            plan = LotLine(
+                lot=lot, count=float(count), bought=float(n), each=each,
+                total=count * each, outlay=n * each,
+                supplied=tuple(supplied), spare=spare,
+                saved=base_outlay - (n * each + extra), closed=tuple(closed))
+    return plan
+
+
+def _rows_keys(rows: dict) -> list:
+    """Every BOM row a set touches, once, in a stable order."""
+    seen = set()
+    for rs in rows.values():
+        for key, _q in rs:
+            seen.add(key)
+    return sorted(seen, key=str)
+
+
+def choose_lots(lots, needs: dict, offers: dict, as_of: Optional[date] = None,
+                configs: Optional[dict] = None) -> tuple:
+    """
+    ([LotLine, ...], what is still needed) -- which sets to buy for this build.
+
+    `needs` is `{(pn, rev): qty}`: a rolled-up BOM with the build quantity
+    already in it. What comes back beside the sets is the same mapping with
+    what they supply taken out of it, which is what the per-part pricing then
+    runs on -- so a part covered by a set is not also bought loose, and a part
+    half covered is bought loose for the half that is left.
+
+    **One set at a time, biggest saving first.** Where two sets share a part,
+    which to buy is a question about both at once, and searching every
+    combination of every set at every count is a different program from this
+    one. So the rule is stated instead: the set that takes the most off the
+    build is taken, what it supplies comes out of the need, and the rest are
+    asked again against what is left. That is exact whenever the sets do not
+    overlap -- which is nearly always -- and honest about itself when they do.
+
+    A set that closes a gap outranks one that merely saves money. See
+    `_plan_lot`.
+    """
+    day = as_of or date.today()
+    remaining = {k: float(v) for k, v in needs.items()}
+    pool = list(sort_lots(lots, as_of=day).live)
+    chosen: list = []
+    while pool:
+        pick = None
+        for lot in pool:
+            plan = _plan_lot(lot, remaining, offers, day, configs)
+            if plan is None:
+                continue
+            # The label and the file only break a tie, so two sets that save
+            # exactly the same amount are chosen the same way twice.
+            rank = (-len(plan.closed), -plan.saved, lot.label, lot.source)
+            if pick is None or rank < pick[0]:
+                pick = (rank, lot, plan)
+        if pick is None:
+            break
+        _rank, lot, plan = pick
+        chosen.append(plan)
+        pool.remove(lot)
+        for pn, rev, qty in plan.supplied:
+            remaining[(pn, rev)] = max(0.0, remaining[(pn, rev)] - qty)
+    return chosen, remaining
+
+
 class Line(NamedTuple):
+    """
+    One part in a costing. `total` is this build's share -- see `Priced`.
+
+    `total` amortizes and `outlay` does not, and the names are chosen so that
+    the figure a caller reaches for by default is the one that describes the
+    design rather than the one that describes the pack size.
+
+    **`qty` is the whole need; everything priced here is about the part of it
+    bought LOOSE.** A row a lot supplies is still a row of the build and still
+    has a line, because "what does this BOM contain" and "what did we buy it
+    from" are different questions and dropping the line would answer neither.
+    What a set covered is `from_lot`, what it came out of is `lot`, and the
+    money for it is on the `LotLine` rather than counted twice here -- so
+    `total` is `loose * each` and is None when a set covered the row entirely.
+    """
+
     pn: str
     rev: object           # the revision the BOM pinned -- what you would buy
     qty: float            # what the build needs
     bought: Optional[float]   # what you would have to buy (MOQ)
     each: Optional[float]
-    total: Optional[float]
+    total: Optional[float]    # loose * each -- this build's share
     offer: Optional[Offer]
+    outlay: Optional[float] = None   # bought * each -- what you actually spend
+    from_lot: float = 0.0     # how much of `qty` came out of a set
+    lot: object = None        # the `LotLine` it came out of, if any
 
     @property
     def label(self) -> str:
         return f"{self.pn}.V{self.rev}" if self.rev not in (None, "") else self.pn
+
+    @property
+    def loose(self) -> float:
+        """What is bought as this part rather than inside a set."""
+        return max(0.0, self.qty - self.from_lot)
+
+    @property
+    def priced(self) -> bool:
+        """
+        Is this row paid for -- by a quote, by a set, or by both?
+
+        The one test a front end should use for "did this get a price". `total
+        is not None` was that test before sets existed and is now the wrong
+        half of the answer: a row a set covers has no per-part total and is not
+        a gap.
+        """
+        return self.total is not None or self.from_lot > 1e-9
+
+    @property
+    def leftover(self) -> Optional[float]:
+        """How much of the minimum this build does not use."""
+        if self.bought is None:
+            return None
+        return max(0.0, self.bought - self.loose)
+
+    @property
+    def forced(self) -> bool:
+        """Did a minimum decide the purchase rather than the need?"""
+        return self.bought is not None and self.bought > self.loose
 
 
 class Costing(NamedTuple):
@@ -1011,7 +2049,7 @@ class Costing(NamedTuple):
     """
 
     lines: list
-    total: float
+    total: float        # amortized: what this build's material is worth
     as_of: date
     unpriced: list      # nobody quoted this part at all
     wrong_rev: list     # sold, but the quote names other revisions
@@ -1021,11 +2059,40 @@ class Costing(NamedTuple):
     leadtime: str = ""                # that offer's own words for it
     paced_by: tuple = ()              # the part(s) sitting at that lead
     unknown_lead: tuple = ()          # priced, but the quote says no lead time
+    # What you would actually spend, minimums and all. `total` is what this
+    # build consumes; this is what the vendors will sell you. See `Priced`.
+    outlay: float = 0.0
+    # The sets this build buys whole -- see `LotLine`. Their money is already
+    # in `total` and `outlay`; the rows they cover carry `from_lot` on their
+    # own `Line` and are not charged twice.
+    lots: tuple = ()
+
+    @property
+    def minimums(self) -> tuple:
+        """The lines a vendor minimum forced you to overbuy, biggest gap first."""
+        forced = [ln for ln in self.lines if ln.forced and ln.outlay is not None]
+        forced.sort(key=lambda ln: -(ln.outlay - (ln.total or 0.0)))
+        return tuple(forced)
+
+    @property
+    def overbuy(self) -> float:
+        """`outlay - total`: money spent on material this build does not use."""
+        return self.outlay - self.total
 
     @property
     def gaps(self) -> int:
         return (len(self.unpriced) + len(self.wrong_rev) + len(self.expired)
                 + len(self.not_yet))
+
+    @property
+    def priced_lines(self) -> tuple:
+        """The rows that got a price, from a quote or from a set."""
+        return tuple(ln for ln in self.lines if ln.priced)
+
+    @property
+    def lot_saving(self) -> float:
+        """What buying sets took off the outlay, against buying loose."""
+        return sum(ll.saved for ll in self.lots)
 
     @property
     def lead(self) -> str:
@@ -1060,14 +2127,25 @@ class Costing(NamedTuple):
 
 
 def cost(node, build_qty: float = 1.0, offers: Optional[dict] = None,
-         as_of: Optional[date] = None) -> Costing:
+         as_of: Optional[date] = None, configs: Optional[dict] = None,
+         lots=None) -> Costing:
     """
     What a rolled-up BOM costs, as a `Costing`.
 
-    `node` is a `rollup.Node`. Only LEAVES are priced -- a subassembly is made,
-    not bought, and pricing it as well as its contents would double every
-    figure. A subassembly you actually buy has no BOM in the index, so it is a
-    leaf here and prices correctly without a special case.
+    **A subassembly with a live quote is BOUGHT, and its contents are not
+    priced.** It used to be that only leaves were priced, which was right for
+    every assembly you make and quietly wrong for one you buy: a bought
+    subassembly priced correctly only as long as nobody had put its BOM in the
+    index, and the day somebody did, the build silently switched to costing the
+    parts a vendor assembles rather than the thing you order. So the question
+    asked of every branch is now "can this be bought" -- a live quote for that
+    revision, or a set that holds it -- and where the answer is yes the walk
+    stops there and the quote is the price. Where there is no quote it is made,
+    and its contents are what you buy. See `rollup.flatten_to_buy`.
+
+    Nothing has to say "this one is made": having no quote IS saying it, and it
+    is the one form of that statement which cannot go stale, because a quote
+    that expires stops being an answer on its own.
 
     **The gaps are reported in three kinds, because they are three jobs.**
     Nobody quoted it: ask for a quote. Sold, but the quote is for another
@@ -1080,6 +2158,14 @@ def cost(node, build_qty: float = 1.0, offers: Optional[dict] = None,
     and the only reason a date on a quote is worth recording if you cannot use
     it.
 
+    **Sets are decided first**, because a set is a purchase and the parts in it
+    are not. `choose_lots` says which sets this build buys and what they cover,
+    the rows are reduced by that, and the per-part pass runs on what is left --
+    so a part inside a set is not also bought loose, and a part half covered is
+    bought loose for the half that is left. `lots` defaults to whatever `load`
+    read alongside the offers; passing offers without lots prices no sets,
+    which is what a caller that has not heard of them means.
+
     **The lead time comes out of the same pass**, as the longest one among the
     offers the total was built from, plus the parts sitting at it. Money and
     time are answered together because they are decided together -- the
@@ -1089,22 +2175,54 @@ def cost(node, build_qty: float = 1.0, offers: Optional[dict] = None,
     from . import rollup as rollupmod
 
     if offers is None:
-        offers, _ = load()
+        offers, found, _ = load()
+        if lots is None:
+            lots = found
     day = as_of or date.today()
     lines, unpriced, wrong_rev, expired, not_yet = [], [], [], [], []
-    grand = 0.0
-    rows = rollupmod.flatten_by_rev(node)
+    grand = spend = 0.0
+    def buyable(pn, rev) -> bool:
+        """Is there a live price for this assembly, as a thing to order?"""
+        cfg = (configs or {}).get(pn)
+        return bool(sort_offers(offers, pn, rev, day, cfg).live
+                    or lots_for(lots or [], pn, rev, day))
+
+    rows = rollupmod.flatten_to_buy(node, buyable)
+    needs = {key: qty * build_qty for key, (qty, _v) in rows.items()}
+
+    # Sets first. Their money goes in here; the rows they cover are marked and
+    # priced for whatever the sets did not supply.
+    lot_lines, remaining = choose_lots(lots or [], needs, offers, day, configs)
+    came_from: dict = {}
+    for ll in lot_lines:
+        grand += ll.total
+        spend += ll.outlay
+        for pn, rev, _q in ll.supplied:
+            came_from.setdefault((pn, rev), ll)
+
     # `rev` is an int for a pinned line and None for an unpinned one, and
     # sorting a mixed tuple raises. Compare on the string form.
-    for (pn, rev), (qty, _v) in sorted(rows.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))):
-        need = qty * build_qty
-        got = best(offers, pn, need, rev, day)
+    for key in sorted(needs, key=lambda k: (k[0], str(k[1]))):
+        pn, rev = key
+        need = needs[key]
+        left = remaining.get(key, need)
+        covered = max(0.0, need - left)
+        from_set = came_from.get(key)
+        cfg = (configs or {}).get(pn)
+        if left <= 1e-9:
+            # Bought entirely inside a set: a row of the build with no price of
+            # its own and no gap either. See `Line.priced`.
+            lines.append(Line(pn, rev, need, None, None, None, None, None,
+                              covered, from_set))
+            continue
+        got = best(offers, pn, left, rev, day, cfg)
         if got is None:
-            lines.append(Line(pn, rev, need, None, None, None, None))
+            lines.append(Line(pn, rev, need, None, None, None, None, None,
+                              covered, from_set))
             # Which gap this is, decided from the same classification the page
             # shows, so a report and a part page cannot disagree about why a
             # part has no price.
-            bucket = sort_offers(offers, pn, rev, day)
+            bucket = sort_offers(offers, pn, rev, day, cfg)
             if not bucket:
                 unpriced.append(pn)
             elif bucket.expired:
@@ -1118,11 +2236,18 @@ def cost(node, build_qty: float = 1.0, offers: Optional[dict] = None,
                 # means the quantity is below the vendor's lowest break.
                 unpriced.append(pn)
             continue
-        offer, bought, ext = got
-        grand += ext
-        lines.append(Line(pn, rev, need, bought,
-                          ext / bought if bought else None, ext, offer))
-    lines.sort(key=lambda ln: (ln.total is None, -(ln.total or 0.0)))
+        offer, priced = got
+        # The amortized figure is the total; the outlay travels beside it. A
+        # build that uses thirty of a 292-piece coil is worth thirty flails,
+        # and the coil is what you have to buy -- see `Priced`.
+        grand += priced.amortized
+        spend += priced.outlay
+        lines.append(Line(pn, rev, need, priced.bought, priced.each,
+                          priced.amortized, offer, priced.outlay, covered,
+                          from_set))
+    # Rows a set paid for sort with the priced ones, not with the gaps: they
+    # have no total of their own and they are not missing a price.
+    lines.sort(key=lambda ln: (not ln.priced, -(ln.total or 0.0)))
 
     # The schedule, from the offers the total was actually built from. The
     # longest one, because everything arriving in a week is still a ten-week
@@ -1131,10 +2256,17 @@ def cost(node, build_qty: float = 1.0, offers: Optional[dict] = None,
     # silent about lead time is listed rather than counted as zero: it is the
     # one most likely to be the real pacing item, precisely because nobody
     # asked.
+    # A set waits like a part waits, so it is in here on the same terms: what
+    # paces a build is the last thing to turn up, and a kit is a thing that
+    # turns up.
     leads = [(ln.offer.lead_days, ln.label, ln.offer.leadtime) for ln in lines
              if ln.offer is not None and ln.offer.lead_days is not None]
+    leads += [(ll.lot.lead_days, ll.label, ll.lot.leadtime) for ll in lot_lines
+              if ll.lot.lead_days is not None]
     unknown_lead = tuple(ln.label for ln in lines
                          if ln.offer is not None and ln.offer.lead_days is None)
+    unknown_lead += tuple(ll.label for ll in lot_lines
+                          if ll.lot.lead_days is None)
     longest = max((d for d, _lbl, _t in leads), default=None)
     paced_by = tuple(sorted(lbl for d, lbl, _t in leads if d == longest))
     # The pacing offer's own words, not a rendering of `longest`. Where two
@@ -1145,16 +2277,22 @@ def cost(node, build_qty: float = 1.0, offers: Optional[dict] = None,
                  if d == longest), "")
 
     return Costing(lines, grand, day, unpriced, wrong_rev, expired, not_yet,
-                   longest, said, paced_by, unknown_lead)
+                   longest, said, paced_by, unknown_lead, spend,
+                   tuple(lot_lines))
 
 
-def currency_of(offers: dict) -> str:
+def currency_of(offers: dict, lots=None) -> str:
     """
     The one currency in play, or "" when the files disagree.
 
     Adding two currencies is a mistake this cannot make silently: an empty
     answer makes the caller print bare numbers rather than label a mixed total
     with a symbol that is wrong for part of it.
+
+    Sets count towards it for the same reason parts do -- a total with a lot in
+    it is as mixed as any other -- and they are optional here only so that a
+    caller holding nothing but offers can still ask.
     """
     seen = {o.currency for lst in offers.values() for o in lst}
+    seen |= {lot.currency for lot in (lots or ())}
     return seen.pop() if len(seen) == 1 else ""

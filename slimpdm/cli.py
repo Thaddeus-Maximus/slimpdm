@@ -3,7 +3,7 @@ slimpdm command line entry point. Argument parsing and dispatch, nothing else --
 every command is one call into `api`, which is the same thing the web front end
 calls. See docs/DESIGN.md.
 
-Only `compile`, `props` and `sw-probe` need a SolidWorks seat; `compare`,
+Only `compile`, `props`, `props-csv`, `prune` and `sw-probe` need a SolidWorks seat; `compare`,
 `merge`, `fetch`, `site` and `server` are pure file operations, and `fetch`
 needs one only for `--open`, where it verifies the set it just materialized.
 """
@@ -68,6 +68,13 @@ def main(argv=None) -> int:
         help="output directory; overrides the one a build spec implies",
     )
     ex.add_argument("--dry-run", action="store_true", help="report without writing")
+    # Three-state on purpose: unset leaves the spec's `children:` alone, and
+    # either flag overrides it for this run without editing the file.
+    ex.add_argument("--children", dest="children", action="store_true", default=None,
+                    help="walk the reference closure of every source (the default)")
+    ex.add_argument("--no-children", dest="children", action="store_false",
+                    help="build only the named sources; pin every child to the "
+                         "revision the vault already holds")
     ex.add_argument(
         "--no-derive",
         dest="derive",
@@ -99,7 +106,7 @@ def main(argv=None) -> int:
         "--stamp",
         dest="stamp",
         default=None,
-        help="releaser's initials -- fills RELEASED BY / DRAWN BY in the "
+        help="releaser's initials -- fills RELEASED BY / DRAFTED BY / DRAWN BY in the "
         "drawing's title block; omit for historical revisions",
     )
     ex.add_argument(
@@ -167,6 +174,31 @@ def main(argv=None) -> int:
     st.add_argument("--open", dest="open_browser", action="store_true",
                     help="open the page when it is written")
 
+    pb = sub.add_parser(
+        "publish",
+        help="the site as a directory you can serve, links resolved for it",
+        description=(
+            "Writes the pages `site` writes, with every artifact link resolved "
+            "against where the file will actually be: the light artifacts "
+            "(PNG/PDF/DXF by default) copied into the output directory, the "
+            "heavy ones (STEP, SLDPRT/SLDASM, SLDDRW) linked to --link-base. "
+            "Without a --link-base the uncopied links are omitted rather than "
+            "written broken."
+        ),
+    )
+    pb.add_argument("dir", nargs="?", default="vault",
+                    help="staging directory, or the vault (default: vault)")
+    pb.add_argument("-o", "--out", default="",
+                    help="where to write (default: build/<dir>-public)")
+    pb.add_argument("--link-base", dest="link_base", default="",
+                    help="URL of the directory being published, e.g. the vault "
+                         "in a Gitea repo; a blob's path within it is appended")
+    pb.add_argument("--copy", default="",
+                    help="comma-separated roles to copy in (default: png,pdf,dxf; "
+                         "keep pdf here or the drawing iframes will not render)")
+    pb.add_argument("--thumb", type=int, default=400,
+                    help="thumbnail size in px (default 400)")
+
     kc = sub.add_parser(
         "kicad", help="zip a KiCAD project into a staging directory as a part"
     )
@@ -174,6 +206,42 @@ def main(argv=None) -> int:
     kc.add_argument("-o", "--out", default="",
                     help="staging directory (default: build/<pn>); point it at an "
                          "existing one to release a board alongside an assembly")
+
+    bp = sub.add_parser(
+        "bom-pn",
+        help="read or set the part number a configuration shows in a BOM",
+        description=(
+            "SolidWorks records a part number as the configuration's "
+            "AlternateName plus BOMPartNoSource, not as a custom property, and "
+            "every index slimpdm writes reads it. With no --set this reports "
+            "what each configuration says and where that comes from. With "
+            "--set it writes the value as USER SPECIFIED on every "
+            "configuration of the file -- one file, one part number, however "
+            "many configurations. Read-only until --apply."
+        ),
+    )
+    bp.add_argument("files", nargs="+", help="SLDPRT/SLDASM files, or bare names in cad/")
+    bp.add_argument("--set", dest="set_to", default="",
+                    help="the part number to write (default: report only)")
+    bp.add_argument("--only", default=None,
+                    help="comma-separated configuration names; default is all of them")
+    bp.add_argument("--cad-dir", default=None, help="default: cad/")
+    bp.add_argument("--apply", action="store_true", help="write (default: dry run)")
+
+    kt = sub.add_parser(
+        "kit",
+        help="stage a kit -- a part that is nothing but a bill of materials",
+        description=(
+            "A kit has no CAD: it is a `pn`, a `rev` and a list of parts, and "
+            "once merged it weighs, costs and fetches like anything else. A "
+            "bom line with no `rev:` is pinned to the newest revision in the "
+            "vault, and the pinned number is what the record carries."
+        ),
+    )
+    kt.add_argument("definition", help="the .kit.yaml, e.g. kits/SC-FULLKIT.kit.yaml")
+    kt.add_argument("-o", "--out", default="",
+                    help="staging directory (default: build/<pn>); point it at an "
+                         "existing one to release a kit alongside its assemblies")
 
     wt = sub.add_parser(
         "weight", help="roll a nested BOM up into a weight, and say where it comes from"
@@ -198,8 +266,12 @@ def main(argv=None) -> int:
     sv.add_argument("--port", type=int, default=8713)
     sv.add_argument("--host", default="127.0.0.1",
                     help="default 127.0.0.1 -- anything else exposes actions with no auth")
-    sv.add_argument("--no-open", dest="open_browser", action="store_false",
-                    help="do not open a browser; just listen")
+    # Three spellings, one flag. `--no-open` was the only one for a while and
+    # is what any existing script says, so it keeps working rather than being
+    # renamed out from under it.
+    sv.add_argument("--nolaunch", "--no-launch", "--no-open",
+                    dest="open_browser", action="store_false",
+                    help="do not open a browser on start; just listen")
 
     sp = sub.add_parser(
         "sw-probe", help="report what the SolidWorks COM surface actually returns"
@@ -227,6 +299,69 @@ def main(argv=None) -> int:
         help="also remove document-level properties (breaks $PRP: drawing notes)",
     )
 
+    pc = sub.add_parser(
+        "props-csv",
+        help="write metadata back into CAD from an edited CSV",
+        description=(
+            "Writes TYPE/DESCRIPTION/FINISH/LENGTH/OD/WD from a CSV into the "
+            "configuration named by each row, and gives WEIGHT the literal "
+            "unit its SW-Mass link does not carry. A blank cell leaves the "
+            "property alone; MATERIAL and WEIGHT values are compared against "
+            "what the document resolves, never written as literals. "
+            "Read-only until --apply."
+        ),
+    )
+    pc.add_argument("csv", help="the edited CSV; needs SOURCE and CONFIG columns")
+    pc.add_argument("--cad-dir", default=None, help="default: cad/")
+    pc.add_argument("--apply", action="store_true", help="write (default: dry run)")
+    pc.add_argument("--unit", default="lb",
+                    help="the literal mass unit to write (default lb)")
+    pc.add_argument("--force-unit", action="store_true",
+                    help="write the unit even where the geometry does not "
+                         "measure as that unit")
+    pc.add_argument("--no-rev-check", dest="rev_check", action="store_false",
+                    help="write rows whose configuration is not at the REV the "
+                         "CSV was read at")
+    pc.add_argument("--only", default=None, help="comma-separated part numbers")
+    pc.add_argument("--limit", type=int, default=None, help="first N files only")
+    pc.add_argument("--spec", default="CSVFIX",
+                    help="build spec to write beside the CAD (default CSVFIX)")
+
+    pn = sub.add_parser(
+        "prune",
+        help="delete document-level properties; cut config properties back to the keep list",
+        description=(
+            "Deletes every document-level custom property and every "
+            "config-level property outside "
+            "TYPE/WEIGHT/MATERIAL/REV/DESCRIPTION/FINISH/LENGTH/OD/WD. "
+            "Never writes a value -- REV is reported but never stamped, so "
+            "configuration revisions survive untouched. Read-only until "
+            "--apply."
+        ),
+    )
+    pn.add_argument("--cad-dir", default=None, help="default: cad/")
+    pn.add_argument("--apply", action="store_true", help="write (default: dry run)")
+    pn.add_argument("--limit", type=int, default=None, help="first N files only")
+    pn.add_argument("--only", default=None, help="comma-separated part stems")
+    pn.add_argument(
+        "--from-build",
+        default=None,
+        metavar="DIR",
+        help="only files listed in DIR/EXPORT.yaml, e.g. build/FULL",
+    )
+    pn.add_argument(
+        "--keep-doc-props",
+        dest="keep_doc",
+        action="store_true",
+        help="leave document-level properties alone (config prune only)",
+    )
+    pn.add_argument(
+        "--rescue",
+        action="store_true",
+        help="copy a keep-list value held only at document level down to the "
+             "configurations before deleting it",
+    )
+
     args = ap.parse_args(argv)
 
     if args.cmd == "usage":
@@ -244,6 +379,34 @@ def main(argv=None) -> int:
             limit=args.limit,
             only=set(args.only.split(",")) if args.only else None,
             delete_doc=args.delete_doc,
+        )
+
+    if args.cmd == "props-csv":
+        from . import fromcsv
+
+        return fromcsv.run(
+            csv_path=args.csv,
+            cad_dir=args.cad_dir,
+            apply=args.apply,
+            unit=args.unit,
+            force_unit=args.force_unit,
+            rev_check=args.rev_check,
+            only=set(args.only.split(",")) if args.only else None,
+            limit=args.limit,
+            spec=args.spec,
+        )
+
+    if args.cmd == "prune":
+        from . import props
+
+        return props.prune(
+            cad_dir=args.cad_dir,
+            apply=args.apply,
+            limit=args.limit,
+            only=set(args.only.split(",")) if args.only else None,
+            from_build=args.from_build,
+            keep_doc=args.keep_doc,
+            rescue=args.rescue,
         )
 
     if args.cmd == "compile":
@@ -264,6 +427,7 @@ def main(argv=None) -> int:
                 limit=args.limit,
                 dry_run=args.dry_run,
                 build_site=args.build_site,
+                children=args.children,
             )
         except api.Refused as exc:
             print(exc)
@@ -289,10 +453,28 @@ def main(argv=None) -> int:
 
         return api.fetch(args.target, args.into, open_sw=args.open_sw)
 
+    if args.cmd == "publish":
+        from . import api
+
+        return api.publish(args.dir, out=args.out, link_base=args.link_base,
+                           copy=args.copy, thumb=args.thumb)
+
     if args.cmd == "kicad":
         from . import api
 
         return api.kicad(args.project, args.out)
+
+    if args.cmd == "bom-pn":
+        from . import api
+
+        return api.bom_pn(args.files, set_to=args.set_to,
+                          only=set(args.only.split(",")) if args.only else None,
+                          apply=args.apply, cad_dir=args.cad_dir)
+
+    if args.cmd == "kit":
+        from . import api
+
+        return api.kit(args.definition, args.out)
 
     if args.cmd == "weight":
         from . import api, rollup
@@ -328,16 +510,33 @@ def main(argv=None) -> int:
     if args.cmd == "cost":
         from . import api, quotes
 
-        node, c, offers, problems = api.price(
+        node, c, offers, lots, problems = api.price(
             args.pn, args.rev, args.qty, as_of=args.as_of)
         for prob in problems:
             print(f"  quotes: {prob}")
-        cur = quotes.currency_of(offers)
+        cur = quotes.currency_of(offers, lots)
         tag = f" {cur}" if cur else ""
         print(f"{args.pn}.V{node.rev}  x{args.qty:g}   quotes live on {c.as_of}")
+        # A part a set covers is priced -- it just has no price of its own. See
+        # quotes.Line.priced.
         priced = [ln for ln in c.lines if ln.total is not None]
-        print(f"  {len(priced)} of {len(c.lines)} distinct parts priced"
+        print(f"  {len(c.priced_lines)} of {len(c.lines)} distinct parts priced"
               f"  ->  {c.total:,.2f}{tag}")
+        # The two figures, never merged. The first is what the build's material
+        # is worth, the second is what the vendors will actually sell you --
+        # see quotes.Priced. Only said when they differ, because on a BOM with
+        # no minimum in it they are the same number and a second line saying so
+        # is noise.
+        if c.overbuy > 0.005:
+            # Sets counted beside parts, because a minimum on a kit overbuys
+            # exactly the way a minimum on a part does and this line is the
+            # only place the difference is explained.
+            n = len(c.minimums)
+            k = sum(1 for ll in c.lots if ll.forced)
+            forced = f"{n} part(s)" + (f" and {k} set(s)" if k else "")
+            print(f"  TO BUY: {c.outlay:,.2f}{tag} -- {c.overbuy:,.2f} of that is "
+                  f"material this build does not use, forced by the minimum on "
+                  f"{forced}")
 
         # Every gap is stated BEFORE the total is read, and each kind
         # separately: they are three different jobs. A total over a partly
@@ -346,6 +545,34 @@ def main(argv=None) -> int:
             if items:
                 print(f"  {label} ({len(items)}): " + ", ".join(items[:12])
                       + (f" +{len(items) - 12} more" if len(items) > 12 else ""))
+
+        # The sets, before the per-part lines, because a set is a purchase
+        # and the parts inside it are not -- reading the lines first and
+        # meeting the sets afterwards would be reading the bill backwards.
+        if c.lots:
+            spent = sum(ll.outlay for ll in c.lots)
+            saved = c.lot_saving
+            how = (f", {saved:,.2f} less than buying those parts loose"
+                   if saved > 0.005 else
+                   (f", {-saved:,.2f} MORE than the parts would cost loose -- "
+                    "taken because nothing else prices all of them"
+                    if saved < -0.005 else ""))
+            print(f"  BOUGHT AS SETS ({len(c.lots)}): {spent:,.2f}{tag}{how}")
+            for ll in c.lots:
+                lead = f" [{ll.lot.lead}]" if ll.lot.lead else ""
+                buy = (f" (buy {ll.bought:g}, minimum)" if ll.forced else "")
+                print(f"    {ll.count:g} x {ll.label:<22} {ll.outlay:9,.2f}"
+                      f"{buy}  {ll.vendor} ({ll.lot.quote.describe()}){lead}")
+                got = ", ".join(
+                    f"{q:g}x {pn}" + (f".V{rev}" if rev not in (None, "") else "")
+                    for pn, rev, q in ll.supplied)
+                print(f"        holds {got}")
+                if ll.spare:
+                    # Pieces inside the sets nothing in this build uses. The
+                    # same fact a minimum reports, in the shape a set has it.
+                    over = ", ".join(f"{q:g}x {pn}" for pn, q in ll.spare)
+                    print(f"        SPARE {over} -- bought inside the sets and "
+                          "not used here")
 
         gap("NOT PRICED", c.unpriced)
         gap("SOLD, BUT NOT THIS REVISION", c.wrong_rev)
@@ -372,14 +599,31 @@ def main(argv=None) -> int:
             print()
             print("  most expensive first:")
             for ln in priced[:args_top(args)]:
-                buy = f"buy {ln.bought:g}" if ln.bought != ln.qty else ""
+                # Two places when it is not a whole number of pieces -- a
+                # length cut from stock buys by the foot, so a 100 ft minimum
+                # against an 18 ft cut really is 5.56 pieces' worth of metal,
+                # and `%g` prints that as 5.55556.
+                shown = (f"{ln.bought:g}" if float(ln.bought).is_integer()
+                         else f"{ln.bought:,.2f}")
+                buy = f"buy {shown}" if ln.forced else ""
                 # The quote, not just the vendor: two numbers from one vendor
                 # are two quotes, and which one this came from is the whole
-                # reason a surprising figure is traceable.
+                # reason a surprising figure is traceable. A price nobody typed
+                # says where it came from, for the same reason and more so.
                 lead = f" [{ln.offer.lead}]" if ln.offer.lead else ""
+                src = (f" <- {ln.offer.stock.describe()}"
+                       if ln.offer.stock else "")
+                # A row a set covered only part of says so, or the line reads
+                # as though the build needed fewer than it does.
+                if ln.from_lot > 1e-9:
+                    src += f" (+{ln.from_lot:g} from {ln.lot.label})"
+                # `buy` and the outlay beside the amortized figure, so a
+                # line whose price came from a minimum says so on its face.
+                spend = (f" (buy {ln.outlay:,.2f})"
+                         if ln.forced and ln.outlay is not None else "")
                 print(f"    {ln.label:<18} need {ln.qty:<7g} {buy:<10}"
-                      f"{ln.total:9,.2f}  {ln.offer.vendor} "
-                      f"({ln.offer.quote.describe()}){lead}")
+                      f"{ln.total:9,.2f}{spend}  {ln.offer.vendor} "
+                      f"({ln.offer.quote.describe()}){lead}{src}")
         return 0
 
     if args.cmd == "fetch-patch":

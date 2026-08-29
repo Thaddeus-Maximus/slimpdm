@@ -39,7 +39,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import api, jobs, paths, site as _site, spec as specmod, store, titleblock
+from . import (api, breakdown as breakdownmod, jobs, partnum, paths,
+               site as _site, spec as specmod, store, titleblock)
 
 DEFAULT_PORT = 8713
 _LOCK = threading.Lock()
@@ -83,6 +84,29 @@ NEW_QUOTE_YAML = """# Every file here is a LIST of quotes. One per vendor is a h
       notes:            # what the number does not say
       breaks:
         - {{qty: 1, price: 0.00}}
+    # Raw stock priced by the length. `unit:` REPLACES `rev:` -- the metal is
+    # not our drawing -- and every part cut from it (STOCK-NUMBER-18FT,
+    # STOCK-NUMBER-30IN) gets a price from this one line. breaks and moq are
+    # then per unit of length. Delete this if nothing here is cut to length.
+    # STOCK-NUMBER:
+    #   unit: ft
+    #   moq: 100        # 100 FEET, not 100 pieces
+    #   breaks:
+    #     - {{qty: 1, price: 0.00}}
+
+  # A LOT: several parts priced as one set, `breaks` counted in SETS. Delete
+  # this unless a vendor quoted a kit -- and keep it whole if they did: a set
+  # price does not divide into per-part numbers, which is the reason it lives
+  # here rather than being spread across `parts:` above.
+  # lots:
+  #   - name: NAME OF THE SET
+  #     moq: 1            # in SETS
+  #     leadtime:         # only if the set differs from the quote's
+  #     contents:
+  #       PART-NUMBER:   {{rev: 5, qty: 2}}
+  #       OTHER-NUMBER:  {{rev: [4, 5], qty: 3}}
+  #     breaks:
+  #       - {{qty: 1, price: 0.00}}
 
 # The next quote is the next item. Delete this if there is only the one.
 # - vendor: VENDOR
@@ -327,10 +351,10 @@ def _stale(src: Path, out: Path) -> bool:
     Do the pages need regenerating?
 
     True when `index.html` is missing, or older than anything baked into it:
-    the records, the quotes, the project's colors, or the renderer itself.
-    That last one matters more than it sounds -- without it, every page written
-    before a change to `site.py` keeps being served, and the fix looks like it
-    did not work. The same goes for every other input here: whatever is not on
+    the records, the quotes, the project's colors, or the renderers themselves
+    (`site.py` and `breakdown.py`). That last one matters more than it sounds --
+    without it, every page written before a change to the renderer keeps being
+    served, and the fix looks like it did not work. The same goes for every other input here: whatever is not on
     this list is a thing you can edit and watch the browser ignore.
 
     Records only -- not artifacts. A STEP is regenerated on every compile with
@@ -344,8 +368,13 @@ def _stale(src: Path, out: Path) -> bool:
         page = index.stat().st_mtime
     except OSError:
         return True
-    if Path(__file__).with_name("site.py").stat().st_mtime > page:
-        return True
+    # `breakdown.py` beside `site.py`: its CSS and its script are baked into
+    # every assembly page too, so a change to the views that did not invalidate
+    # them would be a change you watch the browser ignore -- which is the one
+    # thing this list exists to prevent.
+    for renderer in ("site.py", "breakdown.py"):
+        if Path(__file__).with_name(renderer).stat().st_mtime > page:
+            return True
     # The project's colors are baked INTO each generated file, so editing the
     # config has to invalidate them too. Without this the server's own pages
     # pick up a new accent immediately and every browsed vault page keeps the
@@ -506,6 +535,13 @@ pre.log { background:var(--card); border:1px solid var(--line); border-radius:6p
 .state { font-size:.75rem; padding:.1rem .5rem; border-radius:3px; border:1px solid var(--line); }
 .state.running { border-color:var(--accent); color:var(--accent); }
 .state.failed { border-color:var(--warn); color:var(--warn); }
+/* A footnote marker: the [1][2] beside a vendor with quotes in several files,
+   and the quiet aside beside a price or a description that was derived rather
+   than written down. Small and superscript, so a column of them reads as
+   annotation rather than as more data. */
+.ref { font-size:.72rem; vertical-align:super; color:var(--muted);
+  text-decoration:none; margin-left:.15em; }
+a.ref:hover { color:var(--accent); }
 """
 
 CONFIRM_JS = """
@@ -520,6 +556,42 @@ async function act(url, body, what){
   if(!r.ok){ alert(j.error || ('failed: ' + r.status)); return; }
   if(j.job) location.href = '/jobs/' + j.job;
   else location.reload();
+}
+
+// Deleting is the one action nothing can undo, so it asks twice and the second
+// question is the plain one. The first says WHAT goes and what survives -- a
+// build is disposable output and the vault is not -- because "are you sure" on
+// its own is a question nobody can answer. Both are still refused server-side
+// without the token, like everything else.
+async function wipe(url, body, what, then){
+  if(!confirm(what)) return;
+  if(!confirm('Are you absolutely sure? This is irreversible.')) return;
+  body.confirm = 'yes';
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+                              body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok){ alert(j.error || ('failed: ' + r.status)); return; }
+  location.href = then || '/';
+}
+
+// What each delete actually costs, spelled out. A build is disposable output
+// and a spec is a short file you wrote, and in both cases the expensive thing
+// -- the vault, the CAD -- is untouched. Saying so is what makes the second
+// question answerable.
+const NL2 = String.fromCharCode(10) + String.fromCharCode(10);
+function delBuild(name){
+  wipe('/api/delete-build', {name: name},
+    'Delete the build "' + name + '"?' + NL2
+    + 'Everything under build/' + name + ' goes: the staged records, the '
+    + 'copied CAD, the rendered PDFs and the generated pages.' + NL2
+    + 'The vault is NOT touched -- anything already merged stays merged -- and '
+    + 'neither is the spec, so this build can be compiled again.');
+}
+function delSpec(path){
+  wipe('/api/delete-spec', {path: path},
+    'Delete the build spec "' + path + '"?' + NL2
+    + 'The file goes. The CAD it names is NOT touched, and neither is anything '
+    + 'it has already compiled into build/.');
 }
 """
 
@@ -591,7 +663,9 @@ def page_index() -> bytes:
     builds = "".join(
         f'<div class="row"><span class="name"><a href="/browse/{_esc(b.name)}/">{_esc(b.name)}</a></span>'
         f'<span class="meta">{len(list(store.iter_indexes(b))) - 1} parts</span>'
-        f'<a class="btn" href="/regen/{_esc(b.name)}/">rebuild pages</a></div>'
+        f'<a class="btn" href="/regen/{_esc(b.name)}/">rebuild pages</a>'
+        f'<button class="danger" onclick="delBuild({_esc(json.dumps(b.name))})">delete</button>'
+        "</div>"
         for b in api.builds()
     ) or '<p class="note">nothing compiled yet</p>'
 
@@ -599,7 +673,9 @@ def page_index() -> bytes:
         f'<div class="row"><span class="name"><a href="/spec/{_esc(_relspec(p))}">'
         f"{_esc(_relspec(p))}</a></span>"
         f'<span class="meta">{len(_spec_sources(p))} sources</span>'
-        f'<a class="btn" href="/spec/{_esc(_relspec(p))}">edit &amp; run</a></div>'
+        f'<a class="btn" href="/spec/{_esc(_relspec(p))}">edit &amp; run</a>'
+        f'<button class="danger" onclick="delSpec({_esc(json.dumps(_relspec(p)))})">'
+        "delete</button></div>"
         for p in api.specs()
     ) or ('<p class="note">no build specs yet &mdash; a build spec is any YAML '
           'file with a <code>sources:</code> list, anywhere in the project</p>')
@@ -745,7 +821,7 @@ def page_spec(rel: str) -> bytes:
 only &mdash; the SLDDRW on disk never changes.</p>
 <div class="bar">
   <label>released by <input id="relby" size="6" maxlength="8" placeholder="initials"></label>
-  <span class="note">required &mdash; goes into RELEASED BY and DRAWN BY</span>
+  <span class="note">required &mdash; goes into RELEASED BY, DRAFTED BY and DRAWN BY</span>
 </div>
 <div class="bar">
   <label>release date <input id="reldate" type="date" value="{_esc(_today_iso())}"></label>
@@ -761,7 +837,13 @@ only &mdash; the SLDDRW on disk never changes.</p>
   <button onclick="save()">save</button>
   <button class="go" onclick="save(true)">save &amp; compile</button>
   <span class="note">compile runs SolidWorks and can take hours</span>
-</div>""", crumbs=[("/", paths.label()), (None, Path(rel).parent.name), (None, Path(rel).name)],
+</div>
+<div class="bar">
+  <button class="danger" onclick="delSpec({_esc(json.dumps(rel))})">delete this spec</button>
+  <span class="note">deletes this file and nothing else &mdash; the CAD it names
+  and anything it has already compiled both stay where they are</span>
+</div>""",
+        crumbs=[("/", paths.label()), (None, Path(rel).parent.name), (None, Path(rel).name)],
         script="""
 const RB = document.getElementById('relby');
 RB.value = localStorage.getItem('slimpdm-released-by') || '';
@@ -827,25 +909,41 @@ def page_cost(pn: str, qty: float) -> bytes:
     from . import quotes as quotesmod, rollup as rollupmod
 
     try:
-        node, c, offers, problems = api.price(pn, None, qty)
+        node, c, offers, lots, problems = api.price(pn, None, qty)
     except api.Refused as exc:
         return None
-    cur = quotesmod.currency_of(offers)
+    cur = quotesmod.currency_of(offers, lots)
     lines, grand = c.lines, c.total
-    priced = [ln for ln in lines if ln.total is not None]
+    priced = c.priced_lines
 
     def money(v):
         return "&mdash;" if v is None else (f"{v:,.2f} {cur}" if cur else f"{v:,.2f}")
 
+    descs = _descs()
     rows = "".join(
-        f'<tr><td class="pn">{_esc(ln.label)}</td><td class="num">{ln.qty:g}</td>'
-        f'<td class="num">{"" if ln.bought is None else format(ln.bought, "g")}</td>'
-        f'<td class="num">{"" if ln.each is None else format(ln.each, ".4f")}</td>'
-        f'<td class="num">{money(ln.total)}</td>'
+        f'<tr><td class="pn">{_esc(ln.label)}</td>'
+        + _desc_cell(ln.pn, descs)
+        + f'<td class="num">{ln.qty:g}</td>'
+        # `buy` in the vendor's own terms, then the two costs: this build's
+        # share, and what the purchase order says. A line with no minimum has
+        # the same number twice, so the second is left blank there rather than
+        # repeated -- a column of duplicates teaches you to stop reading it.
+        + f'<td class="num">{"" if ln.bought is None else format(ln.bought, "g")}</td>'
+        + f'<td class="num">{"" if ln.each is None else format(ln.each, ".4f")}</td>'
+        + f'<td class="num">{money(ln.total)}</td>'
+        + '<td class="num">'
+        + (f'<span class="warn-t" title="the minimum forces {format(ln.bought, "g")}'
+           f' where this build uses {ln.qty:g}">{money(ln.outlay)}</span>'
+           if ln.forced else "") + "</td>" 
         f'<td>{(_esc(ln.offer.lead) or "&mdash;") if ln.offer else ""}</td>'
         f"<td>{_esc(ln.offer.vendor) if ln.offer else ''}</td>"
         f"<td>{_esc(ln.offer.sku) if ln.offer else ''}</td>"
-        f'<td class="note">{_esc(ln.offer.quote.describe()) if ln.offer else ""}</td>'
+        + f'<td class="note">{_esc(ln.offer.quote.describe()) if ln.offer else ""} '
+        + _stock_note(ln.offer)
+        + (f' <span class="ref" title="a set covered {ln.from_lot:g} of the '
+           f'{ln.qty:g} this build needs">{ln.from_lot:g} from '
+           f"{_esc(ln.lot.label)}</span>" if ln.from_lot > 1e-9 else "")
+        + "</td>"
         # An unpriced line is a job, and the job is getting a number into
         # `quotes/`. The link is on every row rather than only the gaps,
         # because a fresh quote for a part that already has one is the
@@ -904,41 +1002,114 @@ def page_cost(pn: str, qty: float) -> bytes:
                  f"&mdash; ordered today, the last of it lands "
                  f"{_esc(c.ready_by())}. The build takes the longest lead, not "
                  "the average.</p>")
-    weight = rollupmod.total(node)
+    # The sets, above the parts table: a set is a purchase and the parts in it
+    # are not, so a table of lines that omitted the money spent on kits would
+    # not add up to the total beside it.
+    kits = ""
+    if c.lots:
+        krows = "".join(
+            f'<tr><td class="pn">{_esc(ll.label)}</td>'
+            f'<td class="num">{ll.count:g}</td>'
+            f'<td class="num">{"" if not ll.forced else format(ll.bought, "g")}</td>'
+            f'<td class="num">{format(ll.each, ".4f")}</td>'
+            f'<td class="num">{money(ll.total)}</td>'
+            f'<td class="num">{money(ll.outlay) if ll.forced else ""}</td>'
+            + "<td>" + ", ".join(
+                f"{q:g}&times; {_esc(p)}" for p, _r, q in ll.supplied) + "</td>"
+            + "<td>" + (", ".join(f"{q:g}&times; {_esc(p)}" for p, q in ll.spare)
+                        or "&mdash;") + "</td>"
+            + f'<td>{_esc(ll.lot.lead) or "&mdash;"}</td>'
+            f"<td>{_esc(ll.vendor)}</td>"
+            f'<td class="note">{_esc(ll.lot.quote.describe())}</td></tr>'
+            for ll in c.lots)
+        saved = c.lot_saving
+        how = (f"<b>{money(saved)}</b> less than buying those parts loose"
+               if saved > 0.005 else
+               (f"<b>{money(-saved)}</b> more than those parts would cost loose "
+                "&mdash; taken because nothing else on file prices all of them"
+                if saved < -0.005 else "the same either way"))
+        kits = f"""<h2>Bought as sets</h2>
+<p class="note">{len(c.lots)} set(s), {how}. A set is priced as a set, so whole
+ones are bought and anything they do not cover is bought part by part below.
+<b>Spare</b> is what comes inside the sets that this build has no use for
+&mdash; the same fact a minimum reports, in the shape a set has it.</p>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>set</th><th>sets</th><th>buy</th><th>each</th><th>cost, this build</th>
+<th>to buy</th><th>covers</th><th>spare</th><th>lead</th><th>vendor</th>
+<th>quote</th>
+</tr></thead><tbody>{krows}</tbody></table></div>"""
 
-    return _page(f"cost {pn}", f"""<h1>{_esc(pn)} &times; {qty:g}</h1>
-<div class="bar">
+    # The same tree the tables below describe, as four views over it. The
+    # quantity asked for is a rung of its own, alongside the standard ladder:
+    # this page is where an odd quantity gets answered, and the breakdown must
+    # be about the quantity the rest of the page is about.
+    rungs = breakdownmod.ladder(
+        node, offers, lots, api.part_configs(),
+        set(breakdownmod.LADDER) | {qty}, as_of=c.as_of)
+    tree_html = breakdownmod.render(
+        node, rungs, lambda p, r=None: _describe(p, descs)[0], "", cur,
+        "Where the weight and the money are", default_qty=qty,
+        reload=f"/cost/{urllib.parse.quote(pn)}?qty=%s")
+
+    # The breakdown carries the quantity ladder and a box to type one into, and
+    # both land back here with a real costing -- so the page's own box would be
+    # a second control doing the same thing. It stays for the parts that have
+    # no breakdown to put it in: a purchased part has no BOM, and costing one
+    # at a quantity is exactly what you want a page for.
+    qty_bar = "" if tree_html else f"""<div class="bar">
   <label>build quantity <input id="q" type="number" min="1" step="1" value="{qty:g}"></label>
   <button class="go" onclick="go()">recost</button>
   <span class="note">price breaks and minimum order quantities mean this does
   not scale linearly</span>
-</div>
+</div>"""
+
+    weight = rollupmod.total(node)
+
+    return _page(f"cost {pn}", f"""<h1>{_esc(pn)} &times; {qty:g}</h1>
+{qty_bar}
 {probs}{gap}
 <ul class="stats">
   <li><b>{money(grand)}</b><span>priced parts</span></li>
+  <li><b>{money(c.outlay)}</b><span>to buy</span></li>
   <li><b>{len(priced)}/{len(lines)}</b><span>parts priced</span></li>
   <li><b>{_esc(c.lead) or "&mdash;"}</b><span>longest lead</span></li>
   <li><b>{"&mdash;" if weight is None else format(weight * qty, ".1f")}</b><span>lb total</span></li>
 </ul>
 {sched}
+{tree_html}
+{kits}
 <div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>need</th><th>buy</th><th>each</th><th>cost</th><th>lead</th>
-<th>vendor</th><th>sku</th><th>quote</th><th></th>
+<th>part</th><th>description</th><th>need</th><th>buy</th><th>each</th>
+<th>cost, this build</th><th>to buy</th><th>lead</th><th>vendor</th><th>sku</th>
+<th>quote</th><th></th>
 </tr></thead><tbody>{rows}</tbody></table></div>
+<p class="note"><b>Cost, this build</b> is what this build uses, at the price you
+get for buying the minimum. <b>To buy</b> is filled in only where a vendor
+minimum forces you past what you need, and is what the purchase order says. The
+two answer different questions &mdash; the first is what the design is worth and
+the one to compare two designs on, the second is what leaves the bank &mdash;
+and charging the whole minimum to a build that uses three of a hundred would
+report a pack size as though it were a design decision.</p>
 <p class="note">Only leaf parts are priced &mdash; a subassembly is made, not
 bought, and pricing it as well as its contents would double every figure. Vendor
 files live in <code>quotes/</code> and are read fresh on every request; they are
-not in the vault, because a price is not a revision.</p>""",
+not in the vault, because a price is not a revision.</p>
+<p class="note">A line marked <span class="ref">derived from &hellip;</span> is
+a length cut from stock that was quoted by the foot. Its <b>buy</b> can be a
+fraction of a piece: a 100 ft minimum against an 18 ft length is 5.56 pieces'
+worth of material, which is what the vendor sells you and what you pay for.</p>""",
         crumbs=[("/", paths.label()), ("/browse/vault/", "vault"), (None, f"cost {pn}")],
         script="""
 function go(){
-  const q = document.getElementById('q').value || '1';
-  location.href = '/cost/' + %s + '?qty=' + encodeURIComponent(q);
+  const box = document.getElementById('q');
+  location.href = '/cost/' + %s + '?qty=' + encodeURIComponent(box.value || '1');
 }
-document.getElementById('q').addEventListener('keydown', e => {
+// Only present on a page with no breakdown to carry it -- see `qty_bar`.
+const QBOX = document.getElementById('q');
+if(QBOX) QBOX.addEventListener('keydown', e => {
   if(e.key === 'Enter'){ e.preventDefault(); go(); }
 });
-""" % json.dumps(pn))
+""" % json.dumps(pn) + breakdownmod.JS)
 
 
 def _quote_path(name: str):
@@ -977,6 +1148,113 @@ def _pn_link(pn: str, vault: dict) -> str:
             f"{_esc(pn)}</span>")
 
 
+def _descs() -> dict:
+    """
+    {pn: description} for the vault, with cut lengths falling back to stock.
+
+    A part number is a handle and not a name. `SC-0298` and `SC-0928` are one
+    keystroke apart, and a table of thirty of them asks you to know all thirty
+    by heart -- so every list of parts here carries the description beside the
+    number, out of this one lookup.
+
+    **A length variant inherits the stock's description.** `SC-0298-18FT` is
+    eighteen feet of `SC-0298` and usually has no DESCRIPTION property of its
+    own; showing a blank there would be the page failing to say the one thing
+    it knows. It is marked as inherited by the caller rather than silently
+    presented as the variant's own -- see `_desc_cell`.
+    """
+    return api.part_descriptions()
+
+
+def _describe(pn: str, descs: dict) -> tuple:
+    """(description, was it the stock part's rather than this part's own)."""
+    own = descs.get(pn) or ""
+    if own:
+        return own, False
+    cut = partnum.parse_length_variant(pn)
+    if cut is not None and descs.get(cut.pn):
+        return descs[cut.pn], True
+    return "", False
+
+
+def _desc_cell(pn: str, descs: dict) -> str:
+    """A description as a table cell. Empty is left empty, not filled in."""
+    text, inherited = _describe(pn, descs)
+    if not text:
+        return "<td></td>"
+    if inherited:
+        cut = partnum.parse_length_variant(pn)
+        return (f'<td class="note" title="{_esc(cut.pn)}\'s description &mdash; '
+                f'{_esc(pn)} is {cut.qty:g} ft cut from it">{_esc(text)} '
+                f'<span class="ref">({_esc(cut.pn)})</span></td>')
+    return f"<td>{_esc(text)}</td>"
+
+
+def _vendor_cell(name: str, sources) -> str:
+    """
+    A vendor, linked to the file its quotes are written in.
+
+    A vendor here is a roll-up over quotes rather than a record, so the only
+    honest thing to link it to is the quotes it was rolled up from. One file
+    and the name itself is the link; several and the name carries a numbered
+    reference per file, because a vendor who has quoted three times over two
+    files has two places to go and look and picking one of them to hide would
+    be the page deciding which of your files matters.
+    """
+    files = sorted(sources)
+    if not files:
+        return _esc(name)
+    if len(files) == 1:
+        return (f'<a href="/quotes/{urllib.parse.quote(files[0])}" '
+                f'title="{_esc(files[0])}">{_esc(name)}</a>')
+    marks = "".join(
+        f'<a class="ref" href="/quotes/{urllib.parse.quote(f)}" '
+        f'title="{_esc(f)}">[{i}]</a>'
+        for i, f in enumerate(files, 1))
+    return f"{_esc(name)} {marks}"
+
+
+def _stock_note(offer) -> str:
+    """
+    Where a derived price came from, said on every page that shows one.
+
+    A price nobody typed is exactly the price that has to be traceable, so a
+    cut-to-length offer never appears as a bare number: it names the stock it
+    was worked out from and the length that went into it.
+    """
+    if offer is None or offer.stock is None:
+        return ""
+    s = offer.stock
+    return (f'<span class="ref" title="nobody quoted {_esc(offer.pn)}; this is '
+            f'{_esc(s.stem)} priced by the {_esc(s.unit)}, times '
+            f'{s.per_piece:g} {_esc(s.unit)} in one piece">'
+            f"derived from {_esc(s.stem)}</span>")
+
+
+def _breaks(offer) -> str:
+    """
+    An offer's price breaks, in the unit the thing is bought by.
+
+    A derived offer's quantities are pieces where the vendor's were feet, so
+    they come out fractional -- `5.56+ @ 63.90` is the 100 ft break, counted in
+    18 ft lengths. Rounded to two places rather than printed at full width,
+    because `5.55556+` reads as a defect, and the vendor's own terms go on the
+    hover where they can be checked without widening every column.
+
+    A `Lot` goes through here too: its breaks are counted in SETS and nothing
+    else about them is different, which is why the one thing asked of the
+    argument is whether it came from stock.
+    """
+    if getattr(offer, "stock", None) is None:
+        return _esc(", ".join(f"{q:g}+ @ {p:,.4g}" for q, p in offer.breaks))
+    s = offer.stock
+    said = ", ".join(f"{q * s.per_piece:g} {s.unit}+ @ {p / s.per_piece:,.4g}"
+                     for q, p in offer.breaks)
+    shown = ", ".join(f"{q:,.2f}+ @ {p:,.4g}" for q, p in offer.breaks)
+    return (f'<span title="{_esc(s.stem)} is quoted {_esc(said)} &mdash; '
+            f'{s.per_piece:g} {_esc(s.unit)} in one piece">{_esc(shown)}</span>')
+
+
 def _lead_read(offer) -> str:
     """
     A lead time with the reading of it attached: the words, and the days.
@@ -1011,18 +1289,24 @@ def _lead_cell(offer) -> str:
             f"{_esc(offer.lead)}</span>")
 
 
-def _quotes_in(offers: list) -> list:
+def _quotes_in(offers: list, lots=()) -> list:
     """
-    [(Quote, [Offer, ...])] for a file's offers, in the order they are written.
+    [(Quote, [Offer, ...], [Lot, ...])] for one file, in the order written.
 
-    `read_quotes` returns a flat list of offers because that is what pricing
-    wants; a page wants the documents back. Grouped on the quote's position in
-    the file rather than on the quote itself, since two quotes in one file can
-    agree on every field and still be two quotes.
+    `read_quotes` returns flat lists because that is what pricing wants; a page
+    wants the documents back. Grouped on the quote's position in the file
+    rather than on the quote itself, since two quotes in one file can agree on
+    every field and still be two quotes.
+
+    The sets come back in the same grouping and not in a list of their own: a
+    lot is part of a document, and a page that showed the sets away from the
+    quote that carried them would show a price with no date on it.
     """
     out: dict = {}
     for o in offers:
-        out.setdefault(o.quote.pos, (o.quote, []))[1].append(o)
+        out.setdefault(o.quote.pos, (o.quote, [], []))[1].append(o)
+    for lot in lots or ():
+        out.setdefault(lot.quote.pos, (lot.quote, [], []))[2].append(lot)
     return [out[k] for k in sorted(out)]
 
 
@@ -1057,7 +1341,7 @@ def page_quotes() -> bytes:
 
     day = date.today()
     files = quotesmod.quote_files()
-    problems, offers = [], {}
+    problems, offers, lots = [], {}, []
     rows, livecount = [], 0
     for f in files:
         try:
@@ -1065,12 +1349,13 @@ def page_quotes() -> bytes:
         except OSError as exc:
             problems.append(f"{f.name}: unreadable -- {exc}")
             continue
-        found, probs = quotesmod.read_quotes(text, f.name)
+        found, sets, probs = quotesmod.read_quotes(text, f.name)
         problems.extend(probs)
+        lots.extend(sets)
         for o in found:
             offers.setdefault(o.pn, []).append(o)
         href = f"/quotes/{urllib.parse.quote(f.name)}"
-        if not found:
+        if not found and not sets:
             # A file that parses to nothing still gets a row. Leaving it out
             # would answer "why is this part unpriced" with an empty screen,
             # when the answer is sitting in a file you cannot see.
@@ -1083,11 +1368,19 @@ def page_quotes() -> bytes:
         # dates, three statuses and three sets of parts, and folding them into
         # one row would have to pick one of each to show -- which is the same
         # as saying the other two are not there.
-        for q, parts in _quotes_in(found):
+        for q, parts, sets in _quotes_in(found, sets):
             label, cls = _quote_status(q, day)
             livecount += 1 if q.live_on(day) else 0
             slow = quotesmod.slowest(parts)
             lead = _esc(slow.lead) if slow is not None else "&mdash;"
+            # Sets counted separately from parts. A quote holding one kit and
+            # no loose lines is not an empty quote, and adding the two together
+            # would say it prices four things when it prices one.
+            n = f"{len(parts)}"
+            if sets:
+                n += (f' + <span class="flag" title="'
+                      + _esc("; ".join(x.describe() for x in sets))
+                      + f'">{len(sets)} set(s)</span>')
             rows.append(
                 f'<tr><td class="pn"><a href="{href}">{_esc(q.where)}</a></td>'
                 f"<td>{_esc(q.vendor)}</td>"
@@ -1095,9 +1388,13 @@ def page_quotes() -> bytes:
                 f'<td class="num">{_esc(q.issued or "?")} &rarr; '
                 f'{_esc(q.valid_through) if q.valid_through else "no end"}</td>'
                 f'<td class="{"warn-t" if cls else ""}">{label}</td>'
-                f'<td class="num">{len(parts)}</td>'
+                f'<td class="num">{n}</td>'
                 f'<td class="num">{lead}</td>'
                 f'<td class="note">{_esc(q.reference)}</td></tr>')
+
+    # A few parts record their cut length only in the SolidWorks
+    # configuration, so pricing them needs it. See `partnum.length_of`.
+    cfgs = api.part_configs()
 
     # **A vendor is not a record here, it is a roll-up.** The unit is the
     # quote, so there is nothing to store or edit about OSHCUT itself -- what
@@ -1106,6 +1403,14 @@ def page_quotes() -> bytes:
     # past rather than kept in a file, because a vendor list maintained by hand
     # is a list that disagrees with the quotes within a month.
     vend: dict = {}
+    for lot in lots:
+        v = vend.setdefault(lot.vendor, {"quotes": set(), "parts": set(),
+                                         "latest": None, "leads": [], "live": 0})
+        v["quotes"].add((lot.source, lot.quote.pos))
+        v["parts"].update(lot.pns)
+        if lot.quote.issued and (v["latest"] is None
+                                 or lot.quote.issued > v["latest"]):
+            v["latest"] = lot.quote.issued
     for lst in offers.values():
         for o in lst:
             v = vend.setdefault(o.vendor, {"quotes": set(), "parts": set(),
@@ -1120,11 +1425,13 @@ def page_quotes() -> bytes:
             if o.quote.issued and (v["latest"] is None or o.quote.issued > v["latest"]):
                 v["latest"] = o.quote.issued
     for pn in offers:
-        for o in quotesmod.sort_offers(offers, pn, None, day).live:
+        for o in quotesmod.sort_offers(offers, pn, None, day,
+                                       cfgs.get(pn)).live:
             vend[o.vendor]["live"] += 1
 
     vrows = "".join(
-        f'<tr><td class="pn">{_esc(name)}</td>'
+        f'<tr><td class="pn">'
+        f'{_vendor_cell(name, {src for src, _pos in v["quotes"]})}</td>'
         f'<td class="num">{len(v["quotes"])}</td>'
         f'<td class="num">{len(v["parts"])}</td>'
         f'<td class="num">{v["live"]}</td>'
@@ -1139,20 +1446,54 @@ def page_quotes() -> bytes:
     # because they are frequently different vendors, and a single "best" column
     # would have to pick one of those meanings and hide the other.
     vault = api.vault_parts()
+    descs = _descs()
+
+    # Cut-to-length parts belong in this table even though nobody typed a quote
+    # for them: `SC-0298-18FT` is priced the moment `SC-0298` is quoted by the
+    # foot, and a "parts quoted" list that only shows what somebody typed would
+    # answer "can we buy this" with a blank for every length in the tree.
+    cut = quotesmod.derivable(offers, vault, cfgs)
+    # A part sold only inside a kit is a part you can buy. It has no unit price
+    # -- that is what a set means -- but leaving it out of this table and into
+    # "not quoted" below would send somebody chasing a price that is already on
+    # file, which is the one wrong answer these tables can give.
+    inset = {pn for lot in lots for pn in lot.pns}
     prows = []
-    for pn in sorted(offers):
-        s = quotesmod.sort_offers(offers, pn, None, day)
+    for pn in sorted(set(offers) | cut | inset):
+        s = quotesmod.sort_offers(offers, pn, None, day, cfgs.get(pn))
         live = s.live
         cheap = min((p for o in live for _q, p in o.breaks), default=None)
         quick = quotesmod.soonest(live)
         cur = live[0].currency if live else ""
         why = "" if live else ("every quote expired" if s.expired else
                                "not live today")
+        # The offer count is what this part can be priced from, derived ones
+        # included -- the whole point of the row is that there is something to
+        # buy, and `len(offers[pn])` is zero for every length variant.
+        n = len(quotesmod.offers_for(offers, pn, cfgs.get(pn)))
+        stock = next((o for o in live if o.derived), None)
+        sets = quotesmod.lots_for(lots, pn, None, day)
+        if sets:
+            n = f"{n} + {len(sets)}"
+            why = ""
+            # No price in the `from` column for a set: there is not one. What
+            # goes there is what the set is, which is the honest answer to
+            # "what would this cost" for a part sold in a kit.
+            kits = ('<span class="ref" title="'
+                    + _esc("; ".join(x.describe() for x in sets))
+                    + '">in ' + _esc(", ".join(sorted({x.label for x in sets})))
+                    + "</span>")
+        else:
+            kits = ""
+        vendors = sorted({o.vendor for o in live} | {x.vendor for x in sets})
         prows.append(
             f'<tr><td class="pn">{_pn_link(pn, vault)}</td>'
-            f'<td class="num">{len(offers[pn])}</td>'
-            f'<td>{_esc(", ".join(sorted({o.vendor for o in live})))}</td>'
-            f'<td class="num">{"&mdash;" if cheap is None else f"{cheap:,.4g} {_esc(cur)}"}</td>'
+            + _desc_cell(pn, descs)
+            + f'<td class="num">{n}</td>'
+            f'<td>{_esc(", ".join(vendors))} '
+            f"{_stock_note(stock)}</td>"
+            f'<td class="num">{"&mdash;" if cheap is None else f"{cheap:,.4g} {_esc(cur)}"}'
+            f" {kits}</td>"
             f"<td>{_lead_cell(quick)}</td>"
             f'<td class="warn-t">{_esc(why)}</td></tr>')
 
@@ -1165,11 +1506,22 @@ def page_quotes() -> bytes:
     # Assemblies are left out: they are made, not bought, and listing them as
     # unquoted would bury the fifty parts you can actually do something about
     # under a hundred you cannot.
+    # A length cut from quoted stock is NOT unquoted. Sending somebody to chase
+    # a quote for `SC-0298-18FT` when the metal it comes out of already has a
+    # price on file is the one wrong answer this table can give.
+    #
+    # Nor is a geometric representation. An underscore marks a modelling helper
+    # -- `SC-0036_INNER` is part of how the chain was drawn, not a thing with a
+    # supplier -- so listing it here asks somebody to go and get a quote for
+    # something nobody sells. Same rule as assemblies, for the same reason.
     missing = sorted(pn for pn, (_rev, is_asm) in vault.items()
-                     if not is_asm and pn not in offers)
+                     if not is_asm and pn not in offers and pn not in cut
+                     and pn not in inset
+                     and not partnum.is_geometric_rep(pn))
     mrows = "".join(
         f'<tr><td class="pn">{_pn_link(pn, vault)}</td>'
-        f'<td class="num">V{_esc(vault[pn][0])}</td>'
+        + _desc_cell(pn, descs)
+        + f'<td class="num">V{_esc(vault[pn][0])}</td>'
         f'<td class="num"><a href="/quote/{urllib.parse.quote(pn)}">quote it'
         "</a></td></tr>"
         for pn in missing
@@ -1179,10 +1531,13 @@ def page_quotes() -> bytes:
 <p class="note">{len(missing)} of {nleaf} purchased part(s) in the vault have no
 quote on file at all &mdash; not an expired one, not one for another revision:
 nothing. They are why a total is a lower bound, and they are the one thing a
-directory of quotes cannot show you from the inside. Assemblies are not counted;
-they are made, not bought.</p>
+directory of quotes cannot show you from the inside. Three kinds are left out
+because nobody sells them: assemblies, which are made rather than bought; a
+length cut from stock somebody has already quoted by the foot; and geometric
+representations, the underscore parts that are how something was modelled
+rather than a thing with a supplier.</p>
 <div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>latest</th><th></th>
+<th>part</th><th>description</th><th>latest</th><th></th>
 </tr></thead><tbody>{mrows}</tbody></table></div>"""
                 if missing else
                 f'<h2>Not quoted</h2><p class="same">Every purchased part in the '
@@ -1200,7 +1555,8 @@ mean a new revision of a bolt every time a quote expired.</p>
 <ul class="stats">
   <li><b>{len(files)}</b><span>quote files</span></li>
   <li><b>{livecount}</b><span>quotes live today</span></li>
-  <li><b>{len(offers)}</b><span>parts quoted</span></li>
+  <li><b>{len(set(offers) | cut | inset)}</b><span>parts priceable</span></li>
+  <li><b>{len(lots)}</b><span>sets priced as sets</span></li>
   <li><b>{len(missing)}</b><span>parts not quoted</span></li>
 </ul>
 <div class="bar">
@@ -1212,7 +1568,10 @@ mean a new revision of a bolt every time a quote expired.</p>
 <h2>By vendor</h2>
 <p class="note">Not a record you maintain: a vendor is what its quotes say
 about it, rolled up on the way past. There is nothing here to edit, because
-the quotes are the thing that is true.</p>
+the quotes are the thing that is true &mdash; so the name links to the file
+those quotes are written in, and a vendor whose quotes are spread over several
+files carries one <span class="ref">[n]</span> per file rather than a link to
+whichever one happened to sort first.</p>
 <div class="wrap"><table class="grid-t"><thead><tr>
 <th>vendor</th><th>quotes</th><th>parts</th><th>live offers</th>
 <th>latest quote</th><th>longest lead</th>
@@ -1225,10 +1584,16 @@ the quotes are the thing that is true.</p>
 <h2>Parts quoted</h2>
 <p class="note">Cheapest and soonest are separate columns because they are
 often separate vendors. Both are over the quotes that are live today; an
-expired quote is not a cheap quote.</p>
+expired quote is not a cheap quote. A part marked
+<span class="ref">derived from &hellip;</span> was never quoted itself &mdash;
+it is a length cut from stock that was, priced by the foot. A part marked
+<span class="ref">in &hellip;</span> is sold inside a set: there is no unit
+price for it, because the vendor priced the whole set and that number does not
+divide.</p>
 <div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>quotes</th><th>vendors, live</th><th>from</th><th>soonest</th>
-<th></th></tr></thead><tbody>{"".join(prows)}</tbody></table></div>
+<th>part</th><th>description</th><th>offers</th><th>vendors, live</th>
+<th>from</th><th>soonest</th><th></th>
+</tr></thead><tbody>{"".join(prows)}</tbody></table></div>
 {unquoted}
 <details id="newquote"><summary>new quote</summary>
 <div class="bar">
@@ -1284,11 +1649,12 @@ def page_quote_file(name: str) -> bytes:
     if path is None or not path.is_file():
         return None
     text = path.read_text(encoding="utf-8")
-    found, probs = quotesmod.read_quotes(text, name)
+    found, sets, probs = quotesmod.read_quotes(text, name)
     day = date.today()
 
-    groups = _quotes_in(found)
+    groups = _quotes_in(found, sets)
     vault = api.vault_parts()
+    descs = _descs()
     if groups:
         head = (f'<p class="note">{len(groups)} quote(s) in this file. Part '
                 "numbers link into the vault; one that does not is a number the "
@@ -1301,32 +1667,77 @@ def page_quote_file(name: str) -> bytes:
     # single table of parts would put two different deals in one list with
     # nothing to say which row belongs to which.
     blocks = []
-    for q, parts in groups:
+    for q, parts, kits in groups:
         label, cls = _quote_status(q, day)
         title = (f'<p class="{"changed" if cls else "same"}">'
                  f"<b>{_esc(q.where)}</b> &middot; {_esc(q.vendor)} &middot; "
-                 f"{_esc(q.describe())} &middot; {len(parts)} part(s) &middot; "
+                 f"{_esc(q.describe())} &middot; {len(parts)} part(s)"
+                 + (f" &middot; {len(kits)} set(s)" if kits else "") + " &middot; "
                  f"<b>{label}</b> on {_esc(day)}"
                  + (f" &middot; quote lead {_esc(q.leadtime)}"
                     if q.leadtime else "") + "</p>")
         prows = "".join(
             f'<tr><td class="pn">{_pn_link(o.pn, vault)}</td>'
+            + _desc_cell(o.pn, descs)
             + (f'<td><a href="{_esc(o.url)}">{_esc(o.sku or "link")}</a></td>'
                if o.url else f"<td>{_esc(o.sku)}</td>")
             + f'<td class="num">{o.moq:g}</td>'
             f"<td>{_lead_read(o)}</td>"
             f'<td class="num">{_esc(o.supplies)}</td>'
-            f'<td>{_esc(", ".join(f"{qy:g}+ @ {p:,.4g}" for qy, p in o.breaks))}</td>'
-            f'<td class="num">{"&mdash;" if o.ready_by(day) is None else _esc(o.ready_by(day))}</td>'
+            # Per foot when the line says so, per piece otherwise. Rendering a
+            # stock price the same way as a piece price is how "4.10" reads as
+            # a bar of steel instead of a foot of one.
+            + f"<td>{_breaks(o)}"
+            + (f"/{_esc(o.unit)}" if o.unit else "") + "</td>"
+            + f'<td class="num">{"&mdash;" if o.ready_by(day) is None else _esc(o.ready_by(day))}</td>'
             f'<td class="note">{_esc(o.notes)}</td>'
             "</tr>"
             for o in parts
         )
-        blocks.append(f"""{title}
+        # What a `unit:` line means, said where one is. Only when the quote
+        # actually has one: a note about cut-to-length on every quote in the
+        # directory is a note nobody reads by the third file.
+        stocked = [o for o in parts if o.unit]
+        stock_note = ('<p class="note">'
+                      + ", ".join(f"<b>{_esc(o.pn)}</b>" for o in stocked)
+                      + (" is" if len(stocked) == 1 else " are")
+                      + " priced by the length, so every part cut from "
+                      + ("it" if len(stocked) == 1 else "them")
+                      + " &mdash; <code>-18FT</code>, <code>-30IN</code> &mdash; "
+                      "gets a price from this quote without being listed here. "
+                      "Such a line names no revision: the cut is our drawing, "
+                      "the metal is not.</p>") if stocked else ""
+        # The sets in this quote, as their own table. A set is not a part
+        # with an odd price -- it is one price for several parts -- and a row
+        # of it among the parts would put a figure in a `price breaks` column
+        # that you cannot pay for any one of them.
+        kit_html = ""
+        if kits:
+            krows = "".join(
+                f'<tr><td class="pn">{_esc(lot.label)}</td>'
+                + "<td>" + ", ".join(
+                    f"{i.qty:g}&times; {_pn_link(i.pn, vault)} "
+                    f'<span class="flag">{_esc(i.supplies)}</span>'
+                    for i in lot.items) + "</td>"
+                + f'<td class="num">{lot.moq:g}</td>'
+                f"<td>{_lead_read(lot)}</td>"
+                f"<td>{_breaks(lot)}</td>"
+                f'<td class="note">{_esc(lot.notes)}</td></tr>'
+                for lot in kits)
+            kit_html = f"""<p class="note">{len(kits)} set(s) in this quote,
+priced as sets. The breaks are counted in SETS, and the price does not divide
+into the parts &mdash; a costing buys whole sets when that beats buying the
+parts and says so, and never invents a per-part share.</p>
 <div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>sku</th><th>moq</th><th>lead</th><th>supplies</th>
-<th>price breaks</th><th>here by, if ordered today</th><th>notes</th>
-</tr></thead><tbody>{prows}</tbody></table></div>""")
+<th>set</th><th>one set holds</th><th>moq</th><th>lead</th>
+<th>price per set</th><th>notes</th>
+</tr></thead><tbody>{krows}</tbody></table></div>"""
+        parts_html = f"""<div class="wrap"><table class="grid-t"><thead><tr>
+<th>part</th><th>description</th><th>sku</th><th>moq</th><th>lead</th>
+<th>supplies</th><th>price breaks</th><th>here by, if ordered today</th>
+<th>notes</th>
+</tr></thead><tbody>{prows}</tbody></table></div>""" if parts else ""
+        blocks.append(f"{title}{stock_note}{parts_html}{kit_html}")
     bad = "".join(f'<p class="warn">{_esc(x)}</p>' for x in probs)
 
     return _page(name, f"""<h1>{_esc(name)}</h1>{head}{bad}
@@ -1558,8 +1969,14 @@ def _part_block(f: dict, indent: str = "  ") -> str:
     i2 = indent + "  "
     out = [f"{indent}{_yaml_str(f['pn'])}:"]
     # `rev` first: it is what the line is a price FOR, and reading a price
-    # without it is reading a number for an unknown drawing.
-    out.append(f"{i2}rev: {_rev_scalar(f['revisions'])}")
+    # without it is reading a number for an unknown drawing. A stock line says
+    # `unit:` in the same seat and for the same reason -- it is what this
+    # number is a price for, and here the answer is a foot of material rather
+    # than a revision of a drawing.
+    if f.get("unit"):
+        out.append(f"{i2}unit: {f['unit']}")
+    else:
+        out.append(f"{i2}rev: {_rev_scalar(f['revisions'])}")
     # Then the order you would read them in, and `breaks` last because it is
     # the tallest. Same order the files themselves use, so one written here and
     # one written by hand do not look like two different kinds of file.
@@ -1611,20 +2028,45 @@ def page_quote_part(pn: str) -> bytes:
     pn = pn.strip()
     if not pn:
         return None
-    offers, _problems = quotesmod.load()
+    offers, lots, _problems = quotesmod.load()
     day = date.today()
-    s = quotesmod.sort_offers(offers, pn, None, day)
+    cfg = api.part_configs().get(pn)
+    s = quotesmod.sort_offers(offers, pn, None, day, cfg)
+    kits = quotesmod.sort_lots(lots, pn, None, day)
 
     have = "".join(
         f'<tr><td>{_esc(o.vendor)}</td><td>{_esc(o.sku)}</td>'
-        f"<td>{_esc(o.quote.describe())}</td>"
+        f"<td>{_esc(o.quote.describe())} {_stock_note(o)}</td>"
         f"<td>{_lead_read(o)}</td>"
-        f'<td>{_esc(", ".join(f"{q:g}+ @ {p:,.4g}" for q, p in o.breaks))}</td>'
+        f"<td>{_breaks(o)}</td>"
         f'<td class="note">{_esc(o.notes)}</td>'
         f'<td class="note"><a href="/quotes/{urllib.parse.quote(o.source)}">'
         f"{_esc(o.quote.where)}</a></td></tr>"
         for o in s.live + s.expired + s.superseded
     )
+    # Sets holding this part, before the form. A part already priced inside a
+    # kit is one somebody may not need a loose quote for at all -- and if they
+    # do want one, that it competes with a set is the thing to know first.
+    in_sets = "".join(
+        f'<tr><td class="pn">{_esc(lot.label)}</td><td>{_esc(lot.vendor)}</td>'
+        f'<td class="num">{lot.qty_of(pn):g}</td>'
+        + "<td>" + ", ".join(f"{i.qty:g}&times; {_esc(i.pn)}"
+                             for i in lot.items) + "</td>"
+        + f"<td>{_breaks(lot)}</td>"
+        f'<td class="note">{_esc(lot.quote.describe())}</td>'
+        f'<td class="note"><a href="/quotes/{urllib.parse.quote(lot.source)}">'
+        f"{_esc(lot.quote.where)}</a></td></tr>"
+        for lot in kits.live + kits.expired + kits.superseded)
+    sets_html = (f"""<h2>Sold in a set</h2>
+<p class="note">{len(kits.live)} live set(s) hold this part. The price is for the
+whole set and does not divide into a price for this part &mdash; a costing buys
+whole sets where that beats buying the parts. Writing a loose quote here is
+still worth doing: the two compete, and the cheaper wins.</p>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>set</th><th>vendor</th><th>per set</th><th>the set holds</th>
+<th>price per set</th><th>quote</th><th>quote file</th>
+</tr></thead><tbody>{in_sets}</tbody></table></div>""" if in_sets else "")
+
     have_html = (f"""<h2>What is already on file</h2>
 <p class="note">The SKU and the note are what tell two quotes for one part
 number apart &mdash; the catalog item and the same item with our holes in it are
@@ -1662,11 +2104,19 @@ not the same thing to buy.</p>
     # it: a part number with no page behind it is usually a typo, and finding
     # that out after writing the quote means writing it twice.
     vault = api.vault_parts()
+    descs = _descs()
+    desc, inherited = _describe(pn, descs)
+    # The description beside the number, before you type a price against it.
+    # `SC-0298` and `SC-0928` are one keystroke apart, and the moment to find
+    # out you are quoting the wrong one is before the quote is written.
+    said = (f" &mdash; {_esc(desc)}"
+            + (" <span class=\"ref\">(the stock's description)</span>"
+               if inherited else "")) if desc else ""
     if pn in vault:
         rev, is_asm = vault[pn]
         known = (f'<p class="note"><a href="/browse/vault/'
                  f'{urllib.parse.quote(pn)}.html">{_esc(pn)}</a> is in the vault '
-                 f"at V{_esc(rev)}"
+                 f"at V{_esc(rev)}{said}"
                  + (" &mdash; and it is an <b>assembly</b>, which is made rather "
                     "than bought. Quoting it is a real thing to do for a bought "
                     "subassembly, and a mistake otherwise." if is_asm else "")
@@ -1676,6 +2126,40 @@ not the same thing to buy.</p>
                  "That is fine for something you buy but have never modelled "
                  "&mdash; and it is what a typo looks like too.</p>")
 
+    # A length variant gets told, before the form, that it may not need a quote
+    # at all. Quoting the stock once prices every length cut from it, and
+    # writing this one by hand is the version that goes stale the day the next
+    # length appears.
+    cut = partnum.length_of(pn, cfg)
+    if cut is not None:
+        # Where the cut came from the CONFIG, the stock and the piece share one
+        # part number and "12 ft of SC-0245" would link SC-0245 to itself. Say
+        # where it was read from instead -- that is the surprising part, and it
+        # is the thing to go and check if the figure looks wrong.
+        same = cut.pn == pn
+        of = (f"its configuration <code>{_esc(cfg)}</code>" if same else
+              f'<a href="/quote/{urllib.parse.quote(cut.pn)}">{_esc(cut.pn)}</a>')
+        derived = quotesmod.derive(offers, pn, cfg)
+        if derived:
+            src = ", ".join(sorted({o.stock.stem for o in derived}))
+            known += (f'<p class="same">This is <b>{cut.qty:g} ft</b>, '
+                      + (f"according to {of}" if same else f"cut from {of}")
+                      + ", and it is <b>already priced</b> from the per-length "
+                      f"quote on {_esc(src)} &mdash; see the table below. Write "
+                      "a quote here only if a vendor priced the cut piece "
+                      "itself; both will compete and the cheaper wins.</p>")
+        else:
+            known += (f'<p class="note">This looks like <b>{cut.qty:g} ft</b>, '
+                      + (f"according to {of}" if same else f"cut from {of}")
+                      + ". Nobody has quoted "
+                      + ("it" if same else _esc(cut.pn))
+                      + " by the length yet &mdash; "
+                      f'<a href="/quote/{urllib.parse.quote(cut.pn)}">quote '
+                      f"{_esc(cut.pn)} with <code>unit: ft</code></a> and every "
+                      "length cut from it gets a price at once, this one "
+                      "included. Quoting the cut piece here prices this length "
+                      "and no other.</p>")
+
     return _page(f"quote {pn}", f"""<h1>quote {_esc(pn)}</h1>
 {known}
 <p class="note">Each file in <code>quotes/</code> is a list of quotes. This
@@ -1683,6 +2167,7 @@ writes one &mdash; it never edits a price that is already there, because a
 vendor requoting a part is a new quote and the newest one for that SKU is what
 prices a build.</p>
 {have_html}
+{sets_html}
 <h2>Add a quote</h2>
 <div class="bar">
   <label>into <select id="q-file"><option value="">a new file</option>{opts}</select></label>
@@ -1708,6 +2193,19 @@ prices a build.</p>
   </div>
 </div>
 <div class="bar">
+  <label>priced <select id="q-unit">
+    <option value="">by the piece &mdash; an ordinary part you count</option>
+    <option value="ft">by the foot &mdash; raw stock, cut to length</option>
+    <option value="in">by the inch &mdash; raw stock, cut to length</option>
+    <option value="mm">by the millimetre &mdash; raw stock, cut to length</option>
+    <option value="cm">by the centimetre &mdash; raw stock, cut to length</option>
+  </select></label>
+  <span class="note" id="q-unit-note">the usual answer. Choose a length to
+  quote raw stock: every part cut from it &mdash; <code>-18FT</code>,
+  <code>-30IN</code> &mdash; is priced from this one number, and the breaks and
+  minimum below are then per unit of length</span>
+</div>
+<div class="bar">
   <label>price breaks <input id="q-breaks" size="30" placeholder="1 @ 3.39, 25 @ 2.85"></label>
   <span class="note">quantity @ each, cheapest breaks last. A break is a floor:
   <code>25 @ 2.85</code> means 25 or more at 2.85, and below the lowest
@@ -1716,12 +2214,16 @@ prices a build.</p>
 <div class="bar">
   <label>moq <input id="q-moq" size="4" value="1"></label>
   <label>sku <input id="q-sku" size="14" placeholder="the vendor's number"></label>
-  <label>rev <input id="q-revisions" size="8" placeholder="V5"></label>
-  <span class="note"><b>required</b> &mdash; the revision of this part the price
-  is for, on the part rather than on the quote because one email prices
-  different parts at different revisions. There is no "any": a revision was
-  bumped for a reason, so a price from before it needs confirming rather than
-  quietly carrying over</span>
+  <label id="q-rev-label">rev <input id="q-revisions" size="8" placeholder="V5"></label>
+  <span class="note" id="q-rev-note"><b>required</b> &mdash; the revision of this
+  part the price is for, on the part rather than on the quote because one email
+  prices different parts at different revisions. There is no "any": a revision
+  was bumped for a reason, so a price from before it needs confirming rather
+  than quietly carrying over</span>
+  <span class="note" id="q-stock-note" style="display:none">a per-length price
+  names <b>no revision</b>, and that is not a gap. The cut is our drawing; the
+  metal on their rack is not, so it supplies every revision of every length cut
+  from it</span>
 </div>
 <div class="bar">
   <label>lead time <input id="q-lead" size="26" placeholder="6 weeks, 60-90 days, in stock"></label>
@@ -1760,6 +2262,21 @@ function echo(){
 F.addEventListener('change', echo); V.addEventListener('input', echo);
 NEW.addEventListener('change', echo); I.addEventListener('change', echo); echo();
 
+// A per-length price names no revision, so the field goes away rather than
+// sitting there refusing what you type into it. See `covers`.
+const U = document.getElementById('q-unit');
+function unitEcho(){
+  const stock = !!U.value;
+  document.getElementById('q-rev-label').style.display = stock ? 'none' : '';
+  document.getElementById('q-rev-note').style.display  = stock ? 'none' : '';
+  document.getElementById('q-stock-note').style.display = stock ? '' : 'none';
+  document.getElementById('q-unit-note').textContent = stock
+    ? 'breaks and moq below are per ' + U.value + '. Every part cut from this '
+      + 'one -- named -18FT, -30IN and so on -- is priced from it.'
+    : 'the usual answer. Choose a length to quote raw stock instead.';
+}
+U.addEventListener('change', unitEcho); unitEcho();
+
 async function addQuote(){
   const num = id => document.getElementById(id).value.trim();
   const body = {
@@ -1768,7 +2285,8 @@ async function addQuote(){
     currency: num('q-cur'), issued: I.value, valid_through: num('q-through'),
     reference: num('q-ref'), breaks: num('q-breaks'), moq: num('q-moq'),
     leadtime: num('q-lead'), sku: num('q-sku'), url: num('q-url'),
-    notes: num('q-notes'), revisions: num('q-revisions'), confirm: 'yes'};
+    notes: num('q-notes'), unit: U.value,
+    revisions: U.value ? '' : num('q-revisions'), confirm: 'yes'};
   const r = await fetch('/api/quote', {method:'POST',
       headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
   const j = await r.json().catch(()=>({}));
@@ -2110,7 +2628,85 @@ class Handler(BaseHTTPRequestHandler):
             return self._fetch_patch(body)
         if route == "/api/open":
             return self._open(body)
+        if route == "/api/delete-build":
+            return self._delete_build(body)
+        if route == "/api/delete-spec":
+            return self._delete_spec(body)
         return self._json({"error": "no such action"}, 404)
+
+    def _delete_build(self, body: dict):
+        """
+        Remove a staging directory under `build/`, and nothing else.
+
+        **A build is output, which is what makes this deletable at all.** It is
+        copied CAD, staged records and rendered PDFs, every one of them
+        reproducible by compiling the spec again -- so the cost of being wrong
+        here is an hour of SolidWorks, not a lost drawing. The vault is a
+        different kind of thing and there is deliberately no button for it: a
+        frozen revision is the one thing in the tree that is supposed to be
+        permanent.
+
+        Refused while a job holds the worker. A compile writing into the
+        directory being deleted is a half-deleted build and a job that fails
+        somewhere unhelpful, and the queue exists precisely so two things are
+        never in that directory at once.
+        """
+        import shutil
+
+        name = (body.get("name") or "").strip()
+        # The same whitelist a spec name passes: this becomes a path segment,
+        # and a name that could hold a separator would delete by URL.
+        if not name or not SPEC_NAME.match(name):
+            return self._json({"error": "not a build name"}, 400)
+        d = paths.build_dir() / name
+        # Re-checked after joining, not just validated before it. `_inside`
+        # resolves, so a symlink pointing out of `build/` is caught here too.
+        if not _inside(paths.build_dir(), d) or not d.is_dir():
+            return self._json({"error": f"no such build: {name}"}, 400)
+        if d.resolve() == paths.vault_dir().resolve():
+            return self._json({"error": "that is the vault, not a build"}, 400)
+
+        running = jobs.RUNNER.busy()
+        if running:
+            return self._json(
+                {"error": f"#{running.id} {running.label} is running. Deleting a "
+                          "build directory out from under a job is how you get a "
+                          "half-written one."}, 409)
+        with _LOCK:
+            try:
+                shutil.rmtree(d)
+            except OSError as exc:
+                # Almost always a file open in SolidWorks or a PDF viewer.
+                # Saying which beats "failed".
+                return self._json({"error": f"could not delete it: {exc}"}, 500)
+        return self._json({"deleted": name})
+
+    def _delete_spec(self, body: dict):
+        """
+        Remove one build spec. The CAD it names is not touched.
+
+        Guarded by `api.is_spec` rather than by the filename: a spec is a spec
+        because of what is in it, which is the rule the front page lists them
+        by, and the two must agree or this deletes a file that was never
+        offered. That check also means this cannot be pointed at an arbitrary
+        YAML -- `slimpdm.config.json`, an export index, a record in the vault --
+        because none of those has a `sources:` list.
+        """
+        rel = (body.get("path") or "").strip()
+        if not rel:
+            return self._json({"error": "no path"}, 400)
+        path = paths.repo_root() / rel
+        if not _inside(paths.repo_root(), path) or not path.is_file():
+            return self._json({"error": f"no such file: {rel}"}, 400)
+        if not api.is_spec(path):
+            return self._json(
+                {"error": f"{rel} is not a build spec -- it has no `sources:` "
+                          "list, and this only deletes files that do"}, 400)
+        try:
+            path.unlink()
+        except OSError as exc:
+            return self._json({"error": f"could not delete it: {exc}"}, 500)
+        return self._json({"deleted": rel})
 
     def _open(self, body: dict):
         """
@@ -2261,7 +2857,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"error": f"quotes/{name} already exists. A second quote from "
                           "the same vendor is a second file -- name it for the "
                           "day it was issued."}, 409)
-        problems = quotesmod.read_quotes(text, name)[1]
+        problems = quotesmod.read_quotes(text, name)[2]
         if problems:
             return self._json({"error": problems[0]}, 400)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2300,6 +2896,9 @@ class Handler(BaseHTTPRequestHandler):
                 "url": (body.get("url") or "").strip(),
                 "notes": (body.get("notes") or "").strip(),
                 "revisions": _parse_revisions(body.get("revisions") or ""),
+                # Validated by the loader's own normalizer, so the form cannot
+                # accept a unit the file format will not.
+                "unit": quotesmod._norm_unit(body.get("unit"), pn),
             }
         except ValueError as exc:
             return self._json({"error": str(exc)}, 400)
@@ -2308,8 +2907,17 @@ class Handler(BaseHTTPRequestHandler):
         as_new = bool(body.get("as_new")) and bool(into)
         # The revision belongs to the line, so it is required on every path
         # here -- a part added to a quote that already exists still has to say
-        # which drawing this price was for.
-        if not fields["revisions"]:
+        # which drawing this price was for. A stock line is the exception and
+        # the only one: it prices material by the length, which was never a
+        # price for one of our drawings. It must not claim both.
+        if fields["unit"] and fields["revisions"]:
+            return self._json(
+                {"error": f"this is priced by the {fields['unit']}, so it names "
+                          "no revision -- the metal is the same metal whatever "
+                          "revision the cut is on. Clear the rev, or clear the "
+                          "per-length unit and quote this as a part you buy by "
+                          "the piece."}, 400)
+        if not fields["unit"] and not fields["revisions"]:
             return self._json(
                 {"error": "which revision is this a price for? Every part in a "
                           "quote says -- there is no 'any revision', because a "
@@ -2321,12 +2929,12 @@ class Handler(BaseHTTPRequestHandler):
             if path is None or not path.is_file():
                 return self._json({"error": f"no such quote file: {into}"}, 400)
             old = path.read_text(encoding="utf-8")
-            before, probs = quotesmod.read_quotes(old, path.name)
+            before, had_lots, probs = quotesmod.read_quotes(old, path.name)
             if probs:
                 return self._json(
                     {"error": f"{path.name} does not load as it stands, so "
                               f"nothing was added -- {probs[0]}"}, 400)
-            had = _quotes_in(before)
+            had = _quotes_in(before, had_lots)
             want_quotes = len(had) + (1 if as_new else 0)
             if as_new:
                 # A new quote in an existing file states everything about
@@ -2395,9 +3003,9 @@ class Handler(BaseHTTPRequestHandler):
         # part must be in the one it was meant for. Anything else -- a `parts:`
         # block that is not at the end, a `quotes:` list somewhere unexpected
         # -- fails here with the file untouched.
-        found, probs = quotesmod.read_quotes(text, path.name)
+        found, new_lots, probs = quotesmod.read_quotes(text, path.name)
         landed = [o for o in found if o.pn == pn and o.quote.pos == want_quotes]
-        if probs or not landed or len(_quotes_in(found)) != want_quotes:
+        if probs or not landed or len(_quotes_in(found, new_lots)) != want_quotes:
             if probs:
                 why = probs[0]
             elif into:
@@ -2434,19 +3042,20 @@ class Handler(BaseHTTPRequestHandler):
         text = body.get("text")
         if not isinstance(text, str):
             return self._json({"error": "no text"}, 400)
-        found, problems = quotesmod.read_quotes(text, name)
+        found, sets, problems = quotesmod.read_quotes(text, name)
         if problems:
             return self._json(
                 {"error": "not saved -- " + problems[0]
                           + (f" (+{len(problems) - 1} more)" if len(problems) > 1 else "")},
                 400)
-        if not found:
+        if not found and not sets:
             return self._json(
                 {"error": "not saved -- this prices nothing: `parts:` needs at "
-                          "least one part number with a `breaks:` list"}, 400)
+                          "least one part number with a `breaks:` list, or "
+                          "`lots:` a set with `contents:` and `breaks:`"}, 400)
         path.write_text(text if text.endswith("\n") else text + "\n",
                         encoding="utf-8", newline="\n")
-        return self._json({"ok": True, "parts": len(found)})
+        return self._json({"ok": True, "parts": len(found), "lots": len(sets)})
 
     def _compile(self, body: dict):
         targets = body.get("targets") or ([body["spec"]] if body.get("spec") else None)

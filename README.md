@@ -105,6 +105,7 @@ its own — for a development release, `compile` alone is the whole job.
 | `merge` | no | apply it to the vault as new revisions |
 | `fetch` | only for `--open` | materialize a revision and everything it pins, read-only |
 | `props` | yes | one-time migration: document-level properties → configuration-specific, stamp `REV` |
+| `prune` | yes | delete the document level outright, and cut the config level back to the keep list |
 | `site` | no | write browsable pages for a release or the vault |
 | `server` | no | the same operations from a browser, on 127.0.0.1 |
 | `kicad` | no | zip a KiCAD project into a staging directory as a part |
@@ -138,8 +139,9 @@ resolution depends on it (design doc §5.1), so save your work before running.
 
 **`--released-by XY` stamps the drawings.** Every title-block field the tool controls is
 written in memory before the PDF prints, on every render, to a definite value:
-`WATERMARK` set to `--watermark` (empty by default); `CHECKED BY` and `CHECKED DATE`
-cleared; `RELEASED BY` / `DRAWN BY` set to the initials; `RELEASED DATE` / `DRAWN DATE`
+`WATERMARK` set to `--watermark` (empty by default); `CHECKED BY`, `CHECKED DATE`,
+`ENGINEER` and `ENGINEER CHECKED DATE` cleared; `RELEASED BY` / `DRAFTED BY` /
+`DRAWN BY` set to the initials; `RELEASED DATE` / `DRAFTED DATE` / `DRAWN DATE`
 set to `--release-date`, or today, as `DDMONYYYY`. The SLDDRW is closed without saving,
 so on-disk values never change. See `titleblock.py`.
 
@@ -165,8 +167,9 @@ That third one: the record versions (file, configuration) and so reads the confi
 `REV`, while a drawing's title block resolves `$PRPSHEET:"REV"` against the document. When
 a part carries both and they differ, the PDF and the record shipped beside it state
 different revisions — SC-0250's drawing printed 6 while its record said 5. `props --apply
---rev N` writes the configuration level only, which is how they drift apart. Set both in
-SolidWorks and re-compile. The bump decision reads **design files only**
+--rev N` writes the configuration level only, which is how they drift apart. Either set
+both in SolidWorks and re-compile, or run `prune` and delete the document level for good.
+The bump decision reads **design files only**
 (`source`, `slddrw`) — SolidWorks derivative export is not byte-reproducible, so hashing
 STEPs into it made re-compiling an untouched tree report every part as changed.
 
@@ -238,6 +241,52 @@ called `SC-0250.SLDPRT`. `--all-revs` puts the superseded ones in
 `superseded/`, keeping their versioned names — they are there to be read, not
 opened.
 
+### `prune`
+
+```bash
+slimpdm prune --from-build build/FULL          # dry run: exactly what goes
+slimpdm prune --from-build build/FULL --apply  # write it
+```
+
+Deletes **every** document-level custom property, and every configuration-level
+property outside the keep list:
+
+    TYPE  WEIGHT  MATERIAL  REV  DESCRIPTION  FINISH  LENGTH  OD  WD
+
+The first six are the record. `LENGTH` is how a wire or a cut tube is ordered
+(`1.5 FT`, `40 IN`) and `OD`/`WD` are the conductor and insulation diameters on
+the wire configurations; none of the three is derivable from anything else in
+the tree, so they stay. Everything else is vendor download residue — McMaster
+ships `Desc1`/`Desc2`/`Desc3`, `Copyright`,
+`CAD Model Disclaimer and Terms of Use`, `radio_button32` and friends inside
+every model you pull from it — or dead title-block fields (`drawnby`, `date`,
+`01_rev_desc`) from before drawings resolved against the model.
+
+**This is the fix for `rev_doclevel`.** Two revisions that both look
+authoritative is not a problem you solve by keeping them in sync; it is a
+problem you solve by having one. Deleting the document level leaves the
+configuration's `REV` as the only answer, which is the one the versioning unit
+already uses.
+
+It **never writes a property value**. `REV` in particular is read and reported
+but never stamped, so a configuration sitting at 6 comes through at 6 — the
+opposite of `props --apply --rev N`, which would flatten it back to the default.
+
+Two things to know before `--apply`:
+
+- A drawing note written `$PRP:"DESCRIPTION"` reads the *document* level and
+  goes blank when it disappears. `$PRPSHEET:"DESCRIPTION"` reads the model's
+  and is unaffected, which is the spelling the title blocks here use.
+- A keep-list property held **only** at document level would be deleted with
+  nothing replacing it. The dry run lists these separately; `--rescue` copies
+  them down to the configurations first. Placeholders (`-`, `FIXME`) and
+  `SW-Material`/`SW-Mass` links are not rescued — a link copied out of the
+  document level resolves against `Default` from every configuration.
+
+`--from-build DIR` limits the run to the files `DIR/EXPORT.yaml` actually used.
+Without it the whole of `cad/` is walked, which includes several hundred vendor
+downloads and one-off imports no build has ever opened.
+
 ### `weight` and `cost`
 
 ```bash
@@ -260,6 +309,88 @@ clothes.
 Only leaves are priced: a subassembly is made, not bought, and pricing it as
 well as its contents doubles every figure. **Cost lines name the revision** —
 `SC-0303.V5` — because that is what a vendor either supplies or does not.
+
+### The breakdown — which *branch* is the problem
+
+A roll-up says how much and a contributors table says which parts, and between
+them they still leave the question you actually have in front of a BOM: **which
+branch of this thing is the weight, and which is the money.** Thirty rows
+reading `SC-0421  0.83 lb` do not tell you that the whole cable tray is a
+quarter of the machine.
+
+So an assembly page carries one tree seen four ways, and **one switch decides
+what all four are about** — weight, or money:
+
+| view | what it answers |
+|---|---|
+| **map** | a treemap: which region of the machine is the problem, at a glance |
+| **tree** | the BOM indented, each branch carrying its rolled figure, foldable |
+| **its BOM lines** | this branch's own lines, biggest first |
+| **every part below** | every line item under it, folded by part number |
+
+Zooming in the map narrows the other three to the same branch, and the crumbs
+above walk back out. Weight and cost are the same tree with a different number
+on each line, so they are one section with a switch rather than two sections
+that can disagree about what is in the assembly.
+
+**The build quantity is a ladder of real costings.** Cost does not scale — that
+is what a price break and a minimum *mean* — so a page that multiplied a
+one-off total by ten would be wrong in exactly the place this tool exists to be
+right about. Every rung on the bar (1, 5, 10, 25, 50, 100) is a full costing run
+when the page is written, by the same code `slimpdm cost` calls; the browser
+only picks between the answers. That is also why it is a short ladder rather
+than a box you type into: a generated page cannot run the pricer, and
+reimplementing breaks, minimums and lot selection in JavaScript would be a
+second reading of the rules that can disagree with the first. **`/cost/<pn>` in
+the server takes any quantity** and bakes that number in as a rung of its own.
+Weight really does scale, so it is multiplied.
+
+Five things it refuses to fudge:
+
+- **A tile, a row and a line are the same thing: a place in the tree.** The same
+  part number in three subassemblies is three of them, because the question is
+  where the weight *sits*, and a part that is heavy in one branch and trivial in
+  another answers it wrongly folded into one rectangle. `every part below` is
+  the view that folds by part number, and it says so.
+- **A parent is exactly the sum of its children**, which is what a treemap means
+  and has one consequence worth stating: an assembly's *measured* weight is not
+  what draws its tile. The picture is the decomposition — it has to be, or the
+  children would not fill the parent — and the measured figure sits beside it in
+  the tooltip and in the stats, where a gap between the two is the same finding
+  `slimpdm weight` reports as a difference.
+- **Money is spread evenly over the pieces of a row.** A costing prices a whole
+  row at once, because breaks and minimums depend on the total quantity: five of
+  `SC-0155` is one purchase however many places the tree reaches it from. The
+  only division that invents nothing is per piece, so that is the division, and
+  every tooltip and every `from` column names the row its share came out of.
+- **A set gets its own row.** A lot prices several parts with one figure that
+  does not divide, so smearing it across the parts it holds would be exactly the
+  invention the lot shape exists to refuse. Sets sit beside the assembly, the
+  parts they cover carry no money of their own and say so, and the total still
+  reconciles with `slimpdm cost` to the penny. In weight mode a set is not there
+  at all: a purchase does not weigh anything, the parts do.
+- **Nothing missing is drawn as small.** A part with no weight and a part
+  weighing nothing produce the same rectangle — none — so what could not be
+  valued is counted under the views rather than left to be inferred from an
+  absence.
+
+**Which view you are looking at lives in the URL**, so a refresh brings it
+back: `?m=c&v=tree&q=25&z=SC-A101.V3/SC-A199.V1` is the cost of twenty-five
+builds, as a tree, zoomed into the weldment. That matters most on the server,
+where the reason to refresh is that you have just edited a quote and want the
+same view again with the new number in it. The zoom travels as part numbers
+rather than positions, so a link says where it goes; one that no longer resolves
+lands you as far down as it can get rather than nowhere.
+
+There is exactly one place that decides which button looks pressed, and it reads
+the state — the buttons do not remember anything about themselves, and the
+markup does not bake a default in that would then argue with a URL you arrived
+holding.
+
+The map's layout is squarified, so tiles stay near square and comparable by eye;
+below about 1% of the picture they become slivers, which is the honest limit of
+the form and the reason the other three views exist beside it.
+
 
 ### `quotes/` — every file is a list of quotes
 
@@ -341,6 +472,147 @@ until it says. That holds for catalog parts too: the bolt did not change, but
 the assertion that this price is still the price is exactly what a requote is
 for.
 
+**A part cut from stock is quoted once, by the length.** `SC-0298-18FT` is
+eighteen feet of `SC-0298` — the part number already says so, and that is what
+the `-{n}{IN|MM|CM|FT}` convention is for. A vendor will sometimes quote the cut
+piece, and then it is an ordinary quote like any other; far more often they
+quote the raw stock per foot, and every length cut out of it is priced from that
+one number. So a part in a quote may say `unit:` instead of `rev:`:
+
+```yaml
+- vendor: MCMASTER
+  kind: standard
+  issued: 2026-08-01
+  currency: USD
+  leadtime: in stock
+  parts:
+    SC-0298:
+      unit: ft            # priced BY THE FOOT -- and so no `rev:`
+      sku: 8975K21
+      moq: 100            # 100 FEET, not 100 pieces
+      breaks:
+        - {qty: 1,   price: 4.10}
+        - {qty: 100, price: 3.55}
+```
+
+`SC-0298-18FT`, `SC-0298-4FT` and `SC-0298-30IN` now all have a price, and
+nobody typed one. The breaks convert from per-foot to per-piece and keep the
+shape of the deal — `100 ft @ 3.55` against an 18 ft piece becomes
+`5.56 pieces @ 63.90`, so six pieces is 108 ft, which really does clear a 100 ft
+break, and five is 90 ft, which really does not. The minimum converts the same
+way and is deliberately **not** rounded up to a whole piece: a 100 ft minimum is
+100 ft of material whatever you cut out of it, and charging for six 18 ft
+lengths would invent nine feet nobody is buying.
+
+`ft`, `in`, `cm`, `mm` and `m` are the units. The first four are exactly the
+ones a part number can end in; `m` is there because vendors sell in it — an 89 m
+coil is what the invoice says, and a file that could only record the 292 ft
+somebody converted it to would be storing the conversion instead of the fact. No
+part number ends in `-9M`, so the two sets are deliberately not the same set:
+converting between them is the whole job.
+
+**A part may say its length in the SolidWorks configuration instead**, and three
+in the real vault do — `SC-0245` with `config: SC-0245-12FT` and `finish: CUT TO
+LENGTH`. That part *is* twelve feet of wire rope however little its number
+admits, and pricing it as one foot because of that is wrong by twelve times. So
+a configuration naming a length variant **of its own part number** is read as
+the cut, exactly as the suffix would be.
+
+The check that it names *its own* part number is what keeps this from turning
+every configuration in the tree into a claim about length: `SC-0245` /
+`SC-0245-12FT` is the part telling you its own cut, while `Default`, or a config
+naming some other part, says nothing. The part number still wins where it has
+one — the suffix is the documented convention and a config that disagreed with
+it would be the file arguing with itself. When the stock and the cut share a
+number this way, the `unit:` line under it prices the *material* and the derived
+offer prices the *piece*; only the second is offered as a price for the part,
+since letting both compete would put two different units on one line and let
+`cost` pick the smaller.
+
+A quote written for the cut piece itself still competes: both are offers and
+`cost` takes the cheaper, which is a real question, since pre-cut costs money
+and so does the offcut.
+
+Two consequences, and they are what makes it safe:
+
+- **A `unit:` line names no revision, and `rev:` on one is refused.** This is
+  the single exception to the rule below, and the reason it is not a loophole is
+  that the price was never about our drawing. A revision of `SC-0298-18FT`
+  describes the cut — the length, the ends, the finish — and the metal on the
+  vendor's rack is the same metal whatever we did to the drawing. So a stock
+  quote supplies every revision of the stock and of every length cut from it.
+- **A derived offer says it is derived**, everywhere it appears: the stock it
+  came from and the feet that went into one piece, on the part page, in the
+  costing, on `/quotes`, and in `slimpdm cost`. A price nobody typed is exactly
+  the price that has to be traceable.
+
+**Several parts, one price: a lot.** A vendor quotes a set — two of SC-0155,
+three of SC-0160 and one of SC-0161, 120.00 the set and 99.00 apiece if you take
+five. There is no per-part price anywhere in that document, and manufacturing
+one by splitting the 120 across the three would be inventing three numbers the
+vendor never gave and then costing builds out of them. So a lot is recorded as
+what it is — `lots:` beside `parts:`, its `breaks` counted in **sets**:
+
+```yaml
+- vendor: OSHCUT
+  kind: custom
+  issued: 2026-07-14
+  currency: USD
+  leadtime: 2 weeks
+  lots:
+    - name: bracket set     # what the vendor calls it; optional
+      moq: 1                # in SETS
+      leadtime: 3 weeks     # optional: this set beats the quote's
+      contents:
+        SC-0155: {rev: 5,      qty: 2}
+        SC-0160: {rev: [4, 5], qty: 3}
+        SC-0161: {rev: 1,      qty: 1}
+      breaks:
+        - {qty: 1, price: 120.00}   # one set
+        - {qty: 5, price: 99.00}    # five sets or more, each
+```
+
+Every key a part line has, a lot has, meaning the same thing counted in sets:
+`rev:` per part inside `contents:` because the vendor priced particular
+drawings, `moq:`, `leadtime:`, `sku:`, `notes:`, and breaks that are a floor
+rather than a bracket. A quote may hold nothing but lots; a set of **one** part
+is a pack price — `contents: {SC-0410: {rev: 2, qty: 100}}` is a box of a
+hundred priced as a box, which is a different fact from a hundred-piece minimum
+on a per-piece price.
+
+**A lot prices a build only when the build wants all of it.** Every part in the
+set has to be one the BOM needs, at a revision the set covers. A set with one
+part in it this build has no use for is not a price for this build — buying a
+kit for the two thirds of it you want is a decision, not something to infer from
+a file — so it is reported as available and not used.
+
+**You buy whole sets, and how many is decided by trying them.** A build needing
+4/3/1 out of a 2/3/1 set can take one set and buy the two extra SC-0155 loose,
+or take two sets and have three SC-0160 and one SC-0161 left over; which is
+cheaper depends on the numbers, not on a principle. So every whole count from
+one set up to the count that covers the build is costed, the remainder of each
+priced from the ordinary per-part quotes, and the cheapest wins. The costing
+says which count it chose, what the sets covered, and what came inside them that
+this build has no use for — a figure that came out of a search is exactly the
+one that has to show its working.
+
+**A lot competes on outlay, like a vendor.** It is used only if buying the set
+really is cheaper than buying the parts, against the same quotes `cost` would
+otherwise have picked — with one thing ranked ahead of the money: a set that
+prices a part nothing else prices closes a gap, and closing a gap beats saving
+money on a build that could not be bought at all. Where several sets overlap
+they are taken one at a time, biggest saving first, each decided against what
+the build still needs after the ones before it; that is a stated rule rather
+than a search over combinations, and it is exact whenever the sets do not
+overlap.
+
+**A set is consumed as a set.** `cost, this build` for a lot is the sets the
+build needs at the price paid, and the pieces inside them that nothing uses are
+reported as **spare** rather than amortized away — there is no honest fraction
+of a kit to charge a build for. The row for a part a set covered keeps its place
+in the costing with what the set supplied written on it, so "what does this BOM
+contain" and "what did we buy it from" stay separate questions.
+
 `kind` says what it would cost to get the number again: `standard` is a list
 price anyone can look up, `custom` is work made to our drawing, `manual` is a
 number somebody gave you over the phone. It changes no arithmetic, and it is
@@ -380,10 +652,36 @@ they are opposite facts and both leave the part unpriced.
 
 A break is a **floor, not a bracket**: `qty: 50` means "50 or more, each at that
 price". A quantity below the lowest break is not priced at all rather than
-extrapolated — vendors do not sell one at the hundred-off price. Several quotes
-may offer the same part; `cost` picks the cheapest **by total**, since a vendor
-with a 100-piece minimum can quote the lowest each and still be wrong for a build
-of three.
+extrapolated — vendors do not sell one at the hundred-off price.
+
+**A minimum is recorded, and the cost is amortized.** `moq:` is a fact about the
+vendor and it is kept — you cannot buy three of something sold in hundreds — but
+charging the whole hundred to a build that uses three makes a BOM look wildly
+expensive, makes the same part get *cheaper* as the build gets bigger, and
+reports a pack size as though it were a design decision. Four crimp terminals
+off a 2500-piece reel were the second most expensive line in a real build at
+$63.85; they are 10¢ of terminals.
+
+So every priced line carries **both** figures and each is labelled:
+
+- **cost, this build** — what it uses, at the price you get for buying the
+  minimum. This is what a BOM is worth and the number to compare two designs on.
+  It is `Costing.total`.
+- **to buy** — the whole minimum, because that is what the vendor will sell. It
+  is what the purchase order says. `Costing.outlay`, and `overbuy` is the gap.
+
+`each` is taken at the quantity actually **bought**: a minimum that pushes you
+onto a better break really does buy the material more cheaply, and amortizing at
+a price you did not pay would be wrong in the other direction. The two figures
+are shown side by side, and **to buy** is left blank on lines where no minimum
+forced anything, because a column repeating the one beside it teaches you to
+stop reading both.
+
+Several quotes may offer the same part; `cost` still picks the cheapest **by
+outlay**, not by the amortized share, since a vendor with a 100-piece minimum
+can quote the lowest each — and so the lowest amortized cost — and still be the
+wrong place to buy three from, because buying three there means buying a
+hundred.
 
 **`rev:` scopes a line to what it is a price for.** Only the revisions it names
 are priced from it; `V5` and `5` both parse. There is no way to say "any" — see
@@ -455,7 +753,15 @@ vendor file that covers V5 looks priced until you read the revisions.
   three of them a price today, linking to the part's own Quotes table). A blank
   `buy` used to be the only signal, and it looks identical whether nobody ever
   quoted the part or five quotes all expired.
-- **On an assembly**, in the Roll-up, as the rolled cost and lead of one build.
+- **Sold in a set**, on the part page and on `/quotes`, as its own table under
+  the quotes: what the set holds, what a set costs, and who sells it. Never as a
+  row among the offers — a price you cannot pay for one of these would be the
+  most misleading number on the page. In the vault index a part sold only in a
+  set reads `set` in the `buy` column rather than blank, because a blank there
+  means nobody quoted it, which is the one thing it is not.
+- **On an assembly**, in the Roll-up, as the rolled cost and lead of one build,
+  with **Bought as sets** above the parts: which sets, how many, what they cover,
+  what is spare, and how much they saved against buying those parts loose.
 - **`cost this at any quantity…`** on any page with a price, since breaks and
   minimums make the answer for ten more than ten times the answer for one.
 - **On `/quotes` in the server** — every quote on file, what each is *today*
@@ -467,15 +773,30 @@ vendor file that covers V5 looks priced until you read the revisions.
   another revision, nothing. Those are invisible in every other table by
   construction, because there is no row to look at, so they are counted from the
   vault side and each links straight to the form. Assemblies are left out; they
-  are made, not bought.
+  are made, not bought — and so is a length cut from stock somebody has already
+  quoted by the foot, which is priced without ever being typed.
 - **Part numbers on the quote pages link into the vault**, and one that does not
   is a number the vault has never heard of — usually a typo in a quote file,
   which plain text shows and a dead link would hide.
+- **Beside every part number, its description.** A part number is a handle and
+  not a name: `SC-0298` and `SC-0928` are one keystroke apart, and a table of
+  thirty of them asks you to know all thirty by heart. So every list of parts
+  carries the description — the quote pages, the costing, the roll-up tables,
+  the BOM trees, both indexes. A length variant has none of its own (the length
+  is already in the part number, and nobody types the material twice), so it
+  shows the stock's, marked as the stock's.
+- **On `/quotes`, each vendor links to the file its quotes are written in.** A
+  vendor here is a roll-up over quotes rather than a record you maintain, so the
+  only honest thing to link it to is the quotes it was rolled up from. One file
+  and the name is the link; several and it carries one `[1]` `[2]` per file,
+  because picking one of them to hide would be the page deciding which of your
+  files matters.
 
 Quote data is *baked into* the generated pages, so editing a quote invalidates
 them: the server regenerates before serving whenever anything a page was built
-from is newer than the page — records, quotes, `slimpdm.config.json`, or
-`site.py` itself. That list is the whole contract. Anything missing from it is
+from is newer than the page — records, quotes, `slimpdm.config.json`, or the
+renderers themselves (`site.py`, `breakdown.py`). That list is the whole
+contract. Anything missing from it is
 something you can edit and watch the browser ignore, which is what `quotes/`
 did until a part page went on showing an offer that had been moved to a
 different part number.
@@ -491,8 +812,18 @@ purchased part is a leaf.
 page. The form asks for the vendor, the day it was issued, when it stops being
 true, the price breaks (`1 @ 3.39, 25 @ 2.85` — as it reads in the email), MOQ,
 lead time, SKU, notes and which revisions it covers, and writes
-`quotes/<vendor>-<issued>.yaml`. Three things it can write, because they are
-three different facts:
+`quotes/<vendor>-<issued>.yaml`.
+
+**Priced** is the one question above the breaks: by the piece, or by the foot.
+Choosing a length turns the revision field off — a per-length price names none —
+and says so, rather than leaving a required field there that refuses whatever
+you type into it. Opening the form on a part like `SC-0298-18FT` says up front
+whether the stock it is cut from is already quoted: if it is, the price is
+there and you only need this form if a vendor quoted the cut piece itself; if it
+is not, it links to the form for the stock, where one quote prices every length
+at once instead of this one.
+
+Three things it can write, because they are three different facts:
 
 - **A new file** — a vendor you have no quotes from yet.
 - **A part added to the last quote in a file** — one email quoting six parts is
@@ -564,6 +895,10 @@ shells out to one**, so neither can become the path nobody tests.
 (there is one SolidWorks), and confirms every action server-side. Merge is
 reachable only from the Merge view, where what would be frozen is on screen.
 
+It opens a browser on start; **`--nolaunch`** (also spelled `--no-launch` or
+`--no-open`) just listens, which is what you want when it is already open in a
+tab, or when something else is starting it.
+
 The front page creates build specs — a name, a directory (discovered, not listed, and the
 same list guards the request), and the spec's YAML pre-seeded with `sources:`. A source
 that is not there is refused rather than written into a spec that fails an hour into a
@@ -575,6 +910,24 @@ stamped onto every drawing.
 
 A finished compile links to its build and not to merge; the Merge view is reached from the
 build's own page, after reading it.
+
+**Builds and build specs can be deleted, and nothing else can.** A build is
+output — copied CAD, staged records, rendered PDFs, generated pages — every byte
+of it reproducible by compiling the spec again, so the cost of being wrong is an
+hour of SolidWorks rather than a lost drawing. A spec is a short file you wrote.
+The vault deliberately has no such button: a frozen revision is the one thing in
+the tree that is meant to be permanent.
+
+Both ask twice. The first question names what goes and what survives — deleting
+a build does not touch the vault, so anything already merged stays merged, and
+does not touch the spec, so it can be compiled again; deleting a spec does not
+touch the CAD it names or anything it has already compiled. The second is the
+plain one: *are you absolutely sure? this is irreversible.* "Are you sure" on
+its own is a question nobody can answer, which is why the first one exists.
+Deleting a build is refused while a job holds the worker — a compile writing
+into the directory being deleted is a half-deleted build — and a spec is
+identified by having a `sources:` list, the same rule the front page lists them
+by, so this cannot be pointed at an arbitrary YAML.
 
 **A part page opens the file it describes.** <kbd>ctrl-O</kbd> opens the model,
 <kbd>ctrl-shift-O</kbd> the drawing. What opens is the **editable** copy in the
@@ -613,6 +966,18 @@ resolve names, so this class of edit — deleting the line that *defined* a loca
 while leaving the lines using it — imports and compiles perfectly and fails
 only when that branch runs. It shipped twice in one day.
 
+**It reads the embedded JavaScript too**, on the same terms and for a worse
+version of the same problem: the pages carry their behaviour as Python string
+constants, so nothing compiles them until a browser does, and a rename that
+leaves one reader behind is a `ReferenceError` that surfaces on a click, in one
+branch, on somebody else's machine. It shipped once — renaming a rung index to
+a state field left the set-building helper reading the old name, and because
+that helper is only reached in cost mode, the weight half of a breakdown kept
+working while the cost half silently stopped redrawing. Same rule as the Python
+half: names that might be object keys, property accesses or page-injected
+constants are dropped rather than guessed at, because a check that cries wolf
+is a check nobody runs.
+
 ## Layout
 
 The tree slimpdm is *run against*:
@@ -641,7 +1006,7 @@ slimpdm/
       paths.py          where the project is -- the only place paths are built
       partnum.py        PN conventions: .V5. suffix, underscore rule, length variants
       solidworks.py     ALL COM. comtypes, not pywin32 -- see below
-      props.py          custom-property reading and the migration
+      props.py          custom-property reading, the migration, and `prune`
       export.py         the closure walk and the index
       derive.py         STEP / PDF / DXF / PNG
       compare.py        the review gate
@@ -656,7 +1021,8 @@ slimpdm/
       titleblock.py     what goes into a drawing's title block at PDF time
       kicad.py          KiCAD projects as parts
       rollup.py         nested-BOM traversal: weight, cost, counts
-      quotes.py         quotes, price breaks, lead times, cheapest offer
+      quotes.py         quotes, price breaks, lead times, cheapest offer, lots
+      breakdown.py      the weight/cost views: the data, the CSS, the script
       config.py         slimpdm.config.json -- accent color and scheme
       store.py          hashing, and YAML/JSON index reading and writing
 ```
@@ -692,37 +1058,11 @@ a 2 lb steel bracket is 2.5 mm long.
 
 ## TODO
 
-- [x] Migrate this to a standalone repo. Rename to 'slimpdm'. Make it its own repo. It would be invoked as: `cd /d/sc/hardware && slimpdm <command>` ; thus the same folder structure could be propped up somewhere else (/d/thf/thf-ssact/ for instance) and slimpdm could be ran from there.
-    - [x] the base title should be /d/working/directory then, not sc-pdm
-    - [x] make sure everything is scrubbed of references to 'sc' and 'stockcropper'. **Except measured examples** — "SC-0250's drawing printed REV 6 while its record said 5" is evidence, and a comment citing a part number nobody can look up is worth less than one that does.
-- [x] Better command line doc; make it clear that `slimpdm server` is preferable
-- [x] In patches view, collapse the parts list unless expanded.
-- [x] Anything that's a tooltip should be faint — `.note` had no CSS rule at all, so every one rendered at full body weight.
-- [x] have a way to actually fetch a particular patch into a folder (default to tmp/patch_name)
-- [x] KiCAD export (.zip the whole thing, for now, I guess?)
-- [x] weight viewer breakdown
-- [x] vendor data — `quotes/*.yaml`, price breaks, MOQ, cheapest-by-total, assembly cost at any build quantity
-- [x] Redlines are no longer a gate. `--redline` waived the *whole* review gate, not just "a frozen revision exists and differs"; the warning is now purely front-end.
-- [x] hotkey in the part view to open the base file (e.g. the one in cad/ ) in SOLIDWORKS. ctrl-o to open sldprt/asm, ctrl-shift-o to open slddrw. It is possible: the shell association, not COM, and only from the server — the page names the files and the server finds the working copy. Several files of that name put up a picker rather than refusing.
-- [x] pull data from sc-inventree.thadhughes.xyz to populate /d/SC/hardware with vendor data, and give diffs on any properties (this is a one-off task, not something we'd ever do again). Run 2026-08-03: 18 vendor files, 98 priced parts, and a 52-part property report. `/d/SC/hardware/scripts/inventree-pull.py` reads `INVENTREE_URL` / `INVENTREE_TOKEN` from the environment and is deliberately NOT a slimpdm verb — nothing here should know InvenTree existed. It wrote `vendors/*.yaml` (one file per vendor and currency, never over a file it did not write; that directory is now `quotes/` and the shape is a list, so re-running it would need updating first) and *reports* property differences against the vault rather than applying them, because the vault is write-once and the fix belongs in SolidWorks.
-    - [x] **A price break is quoted in the supplier's units.** McMaster's `qty: 1, price: 13.57` is a box of 100, so quantities multiply by `pack_quantity` and prices divide by it. Copied across unchanged it said a screw costs 13.57. Measured, not assumed: every pack SKU in the catalog carries one break between 12 and 14, while the SKUs with no pack quantity in the same file carry ordinary per-piece prices.
-    - [x] The pull reads the quote files back through slimpdm's own loader afterwards and names every part offered by two files, because `cost` takes the cheapest total and a leftover file wins silently. It caught the shipped example files pricing SC-0303 at 1.26 against the real 13.57; they were illustrative by their own admission and are gone.
-- [x] respect a slimpdm.config.json file in the root dir with these properties: `color` (accent, `#` optional) and `color-scheme` (light/dark/auto). `.yaml` accepted too. Editing it invalidates the generated pages, which bake it in.
-- [x] writing patches out is now a **snapshot**: that patch and all priors, de-versioned to the original filenames so SolidWorks can open them, newest revision of each part only, with a checkbox to also write superseded ones into `superseded/`.
-- [x] build specs are found anywhere in the project, by content (`sources:`), not in a hardcoded list of folders.
-- [x] **lead time.** `leadtime:` on a quote and on a part (the part wins, the document's applies to the rest), holding the vendor's own words — `60-90 days ARO`, `in stock`, `about a week`. It started as `lead_days: <int>` and that was wrong: every real file had already pushed the hedge into a comment beside the number, which is the file telling you the fact is a phrase. Calendar days are derived for sorting and scheduling — slow end of a range, 7/5 for business days, a stated number beating "often in stock" — and never shown in place of what the vendor actually said. `cost` reports the longest among the offers it priced from and names the part that sets it; a priced part whose quote is silent is reported as unknown rather than counted as instant, which is what would let a schedule quietly rest on the parts that happened to mention a number.
-- [x] **`/quotes` in the server** — every quote on file with what it is *today*, a by-vendor roll-up (derived, not stored: the unit is the quote), the parts covered, and an editor per file. Saving is validated by `quotes.read_quotes`, the same function `load` calls, so the page cannot accept a file that costing will later reject.
-- [x] **a revision on every quoted part, required.** `rev:` — one number or a list — says what that line is a price FOR. It lives on the part, not on the quote: one email prices SC-0007 at V5 and SC-0012 at V3, and a quote-level default is how a part gets priced at a revision nobody wrote down for it, so one is refused rather than read. There is no "any revision" either — a rev was bumped for a reason, so a price from before it needs confirming rather than quietly carrying over, catalog parts included. All 102 lines in the 20 real files carry `rev: 5`, which is the whole vault.
-- [x] **`/quotes` says what is missing.** A directory of quotes can only show what somebody already priced; the question at the end of a costing is the opposite one. The page ends with the purchased parts in the vault that have no quote at all (53 of 148 when this was written), each linking to the form, assemblies excluded because they are made rather than bought. Part numbers everywhere on those pages link into the vault, and one that does not is a number the vault has never heard of.
-- [x] **several quotes in one file.** First as a `quotes:` list under a file header, then — once it was clear the header was the problem — as the whole shape: `vendors/` became `quotes/`, and every file in it is a plain list of quote objects with no header above them, each carrying its own vendor, kind, dates, currency, lead time and `revisions`. A file is a container and adds nothing; the earlier versions all let provenance depend on which file something was filed in. `parts:` is a mapping, so a part written twice in one quote was silently losing a price — both YAML and JSON keep the last of two identical keys. That is now caught in the parser and named; it had eaten a price in two of the eighteen real files (SERPAC's un-modded enclosure, AutomationDirect's second sensor variant), both since restructured. Superseding now keys on vendor AND sku, because "RB66P06B16B WITH MODS" is not a requote of "RB66P06B16B" and pricing a modified part at the catalog price is the silent kind of wrong.
-- [x] **writing a quote down from the browser.** `write down a quote for this…` on any part page, and a part box on `/quotes`. Breaks are typed as they read in the email (`1 @ 3.39, 25 @ 2.85`). One email quoting six parts is one quote, so it can append a part into an existing file — as text, comments intact, refused if `parts:` is not where the lines would land. It never overwrites a price: a requote is a new quote, and the newest from a vendor is what prices a build.
-
+- [ ] `cost` prices leaves only, so a subassembly you *buy* is priced correctly only because it has no BOM in the index. If a bought subassembly ever gets one, it will be priced as though it were made. WHAT NEEDS TO HAPPEN: if cost is not given, (or is given as a string like "unorderable" or "assembly") compute it from children. but if cost for a subassembly is given, then that overrides.
+- [ ] `fetch --open` verification reads `IComponent2::GetPathName`, which returns the *stored* reference rather than where a document loaded from, so it cannot tell a real containment failure from a stale path.
+- [ ] on build/weight page allow these sizes: 1, 10, 100, 1000, or a custom (numeric input).
+- [ ] in weight/cost heatmap, report the weight (or cost) in the header of child/grandchild assemblies; not just direct children
 
 ### pause
 
-- [ ] Vendor data is one round of design, not a finished system. No on-hand stock, no reservations, no currency conversion (a mixed-currency total refuses to label itself rather than adding dollars to euros), no quote expiry, no "who did we actually buy from last time".
-- [ ] `cost` prices leaves only, so a subassembly you *buy* is priced correctly only because it has no BOM in the index. If a bought subassembly ever gets one, it will be priced as though it were made. WHAT NEEDS TO HAPPEN: if cost is not given, (or is given as a string like "unorderable" or "assembly") compute it from children. but if cost for a subassembly is given, then that overrides.
 - [ ] KiCAD is a zip and nothing more — no netlist parsing, no BOM extraction, so a board contributes no line items to the cost of the assembly holding it.
-- [ ] Job history is per-process; restarting the server loses it.
-- [ ] `fetch --open` verification reads `IComponent2::GetPathName`, which returns the *stored* reference rather than where a document loaded from, so it cannot tell a real containment failure from a stale path.
-

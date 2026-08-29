@@ -13,6 +13,28 @@ sources:
 slimpdm compile cad/V6TEST.build.yaml      ->  build/V6TEST/
 ```
 
+**`children: false` builds the sources and nothing else.** By default a source
+is a root and its whole reference closure is compiled with it -- which is what
+a release wants, and is wrong for the other kind of build: a metadata fix
+touching ten files, three of which happen to be assemblies, drags two hundred
+untouched parts into the staging directory and then into the merge selection.
+
+```yaml
+# cad/CSVFIX.build.yaml
+children: false
+sources:
+  - SC-A013.SLDASM
+  - SC-0155.SLDPRT
+```
+
+The assemblies still get their BOMs; every child that was not built is
+**pinned to the revision the vault already holds** for it, by the file and
+configuration the component resolves to. So the record says the same thing it
+would have said, without opening the document to find it out. A child the
+vault has never frozen cannot be pinned, and is reported as a problem rather
+than dropped from the BOM -- a build that quietly shortened an assembly's
+contents would be the one failure this must not have.
+
 Three conventions, so the file says as little as possible:
 
   - **The spec names the release.** `V6TEST.build.yaml` compiles to
@@ -47,6 +69,7 @@ class Spec(NamedTuple):
     output: str
     path: Path
     name: str
+    children: bool = True   # walk the reference closure, or build only `sources`
 
 
 def looks_like_spec(arg: str) -> bool:
@@ -136,7 +159,11 @@ def load(path: str) -> Spec:
     if output is not None and not isinstance(output, str):
         raise ValueError("`output:` must be a directory path")
 
-    unknown = set(data) - {"sources", "output"}
+    children = data.get("children", True)
+    if not isinstance(children, bool):
+        raise ValueError("`children:` must be true or false")
+
+    unknown = set(data) - {"sources", "output", "children"}
     if unknown:
         # Refuse rather than ignore. A misspelled key in the file that decides
         # what gets built should not fail silently.
@@ -147,4 +174,5 @@ def load(path: str) -> Spec:
         output=output or str(paths.build_dir() / name),
         path=p,
         name=name,
+        children=children,
     )

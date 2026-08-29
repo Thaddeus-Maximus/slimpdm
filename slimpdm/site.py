@@ -34,7 +34,8 @@ import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import compare, paths, store, vault as vaultmod
+from . import (artifacts, breakdown, compare, partnum, paths, store,
+               vault as vaultmod)
 
 THUMBS = "thumbs"
 PAGES = "_site"
@@ -171,6 +172,19 @@ def _rel(target: Path, page: Path) -> str:
     return os.path.relpath(target, page.parent).replace(os.sep, "/")
 
 
+# Where a DOWNLOADABLE artifact is linked -- see `artifacts.py`. Set once per
+# run like _OFFERS/_LOTS/_CONFIGS below, and `Local` is what `site` has always
+# done, so nothing changes unless `publish` puts something else here. Page-to-
+# page links and thumbnails never go through it: those are inside the output
+# directory already and are relative by construction.
+_ARTIFACTS = [artifacts.Local()]
+
+
+def _art(blob: Path, page: Path, role: str):
+    """The URL for one artifact, or None when there is nothing to link to."""
+    return _ARTIFACTS[0].url(blob, page, role)
+
+
 def _ext_label(name: str) -> str:
     """
     The label for a file is its EXTENSION: SLDPRT, SLDASM, SLDDRW, STEP...
@@ -206,9 +220,10 @@ def _file_cells(rec: dict, base: Path, page: Path, prefix: str = "") -> str:
         f = have.get(role)
         target = base / (prefix + Path(f["name"]).suffix) if (f and prefix) else (
             base / f["name"] if f else None)
-        if f and target and target.exists():
+        href = _art(target, page, role) if (f and target and target.exists()) else None
+        if href:
             out.append(f'<td class="num" data-sort="1">'
-                       f'<a href="{_rel(target, page)}">{_esc(_ext_label(f["name"]))}</a></td>')
+                       f'<a href="{href}">{_esc(_ext_label(f["name"]))}</a></td>')
         else:
             out.append('<td class="num miss" data-sort="0">&mdash;</td>')
     return "".join(out)
@@ -248,6 +263,53 @@ def _pick(rec: dict, base: Path, role: str):
 
 
 META_FIELDS = ("rev", "config", "material", "finish", "weight", "source")
+
+
+def _rec_desc(recs: dict):
+    """`get` for `_desc_of`, over a staging directory's records."""
+    return lambda pn: (recs.get(pn) or {}).get("description", "")
+
+
+def _hist_desc(hist: dict):
+    """
+    `get` for `_desc_of`, over the vault's history.
+
+    The newest revision speaks for the part number: a description is what the
+    thing IS, and the current answer is the one a list of parts wants.
+    """
+    def get(pn):
+        revs = (hist or {}).get(pn) or []
+        return next((x.get("description", "") for x in revs
+                     if x.get("description")), "")
+
+    return get
+
+
+def _desc_of(pn, get) -> str:
+    """
+    A part's description, with a cut length inheriting the stock it comes from.
+
+    `SC-0298-18FT` is eighteen feet of `SC-0298`, and it usually carries no
+    DESCRIPTION of its own: the length is already in the part number and nobody
+    types the material twice. Leaving the cell blank there is the page
+    declining to say the one thing it knows, so the stock's description stands
+    in with the length appended -- `1.5in 6061-T6 extrusion &middot; 18 ft`,
+    which is what the part actually is.
+
+    `get(pn) -> description` is however the caller reaches a record: a staging
+    directory's `recs`, the vault's `hist`, a roll-up's `lookup`. The rule
+    lives here rather than at each of the ten places a part gets listed,
+    because ten copies of it is nine chances for a table to disagree with the
+    one beside it.
+    """
+    own = (get(pn) or "").strip()
+    if own:
+        return own
+    cut = partnum.parse_length_variant(str(pn))
+    if cut is None:
+        return ""
+    stock = (get(cut.pn) or "").strip()
+    return f"{stock} · {cut.qty:g} ft" if stock else ""
 
 
 def _meta_rows(rec: dict) -> str:
@@ -414,7 +476,7 @@ kbd { font-family:ui-monospace,monospace; font-size:.75rem; padding:.05rem .35re
 .rev .when { color:var(--muted); font-size:.8rem; }
 .changed { font-family:ui-monospace,monospace; font-size:.8rem; color:var(--warn); }
 .same { color:var(--muted); font-size:.8rem; }
-"""
+""" + breakdown.CSS
 
 SORT_JS = r"""
 document.querySelectorAll('table.grid-t th').forEach((th,i)=>{
@@ -694,8 +756,10 @@ FLIP_JS = r"""
 PDF_VIEW = "#pagemode=none&navpanes=0"
 
 
-def _pdf_src(pdf, page) -> str:
-    return _rel(pdf, page) + PDF_VIEW
+def _pdf_src(pdf, page):
+    """The iframe source for a drawing, or None when there is none to show."""
+    u = _art(pdf, page, "pdf")
+    return u + PDF_VIEW if u else None
 
 
 def _flip(prev, next_) -> str:
@@ -724,7 +788,10 @@ def render_release_part(rec, recs, d, page, thumb, base, prev=None, next_=None) 
         (f'<div class="hero"><img src="{_rel(png, page)}" alt="{_esc(pn)}"></div>' if png else "")
     )
     links = " ".join(
-        f'<a href="{_rel(p, page)}">{_esc(label)}</a>' for _, label, p in _files_of(rec, base)
+        f'<a href="{u}">{_esc(label)}</a>'
+        for u, label in ((_art(p, page, role), label)
+                         for role, label, p in _files_of(rec, base))
+        if u
     )
     kids_html = ""
     if rec.get("bom"):
@@ -735,14 +802,14 @@ def render_release_part(rec, recs, d, page, thumb, base, prev=None, next_=None) 
         kids_html = "<h2>Bill of materials</h2>" + _tree_html(
             rows,
             href=lambda r: f"{r[1]}.html" if r[1] in recs else None,
-            describe=lambda r: recs.get(r[1], {}).get("description", ""),
+            describe=lambda r: _desc_of(r[1], _rec_desc(recs)),
         )
     used = _where_used(recs, pn)
     used_html = ""
     if used:
         rows = "".join(
             f'<tr><td class="pn"><a href="{_esc(u)}.html">{_esc(u)}</a></td>'
-            f'<td>{_esc(recs.get(u, {}).get("description",""))}</td>'
+            f'<td>{_esc(_desc_of(u, _rec_desc(recs)))}</td>'
             f'<td class="num">{_esc(q)}</td></tr>'
             for u, q in used
         )
@@ -751,20 +818,22 @@ def render_release_part(rec, recs, d, page, thumb, base, prev=None, next_=None) 
                      f"</thead><tbody>{rows}</tbody></table></div>")
     else:
         used_html = '<h2>Used by</h2><p class="same">nothing in this release uses it</p>'
+    pdf_src = _pdf_src(pdf, page) if pdf else None
     pdf_html = (
-        f'<h2>Drawing</h2><iframe class="pdf" src="{_pdf_src(pdf, page)}" title="{_esc(pn)} drawing"></iframe>'
-        if pdf else ""
+        f'<h2>Drawing</h2><iframe class="pdf" src="{pdf_src}" title="{_esc(pn)} drawing"></iframe>'
+        if pdf_src else ""
     )
     # A staged part is priced against the revision it carries, the same way a
     # frozen one is against the revision it froze. `quotes/` is not in the
     # vault, so it is equally current for both.
-    offers_html = render_offers(pn, rec.get("rev"), _OFFERS[0])
+    offers_html = render_offers(pn, rec.get("rev"), _OFFERS[0], _CONFIGS[0],
+                                _LOTS[0])
     flag = ('<span class="flag" title="a modelling helper, not a catalog part">geometric rep</span>'
             if rec.get("geometric_rep") else "")
     body = f"""<a class="back" href="{_rel(base / 'index.html', page)}">&larr; index</a>
 {_flip(prev, next_)}
 <h1>{_esc(pn)} {flag}</h1>
-<p class="sub">{_esc(rec.get("description") or "")}</p>
+<p class="sub">{_esc(_desc_of(pn, _rec_desc(recs)))}</p>
 {_open_slot(rec)}
 <div class="two">
   <div>{hero}<table class="kv">{_meta_rows(rec)}</table><p class="links">{links}</p></div>
@@ -802,7 +871,7 @@ def _merge_view(d: Path, recs: dict, page: Path, thumbs: dict) -> tuple:
         mini = f'<img class="mini" src="{_rel(t, page)}" alt="" loading="lazy">' if t else ""
         link = (f'<a href="{PAGES}/{_esc(pn)}.html">{_esc(pn)}</a>'
                 if pn in recs else _esc(pn))
-        desc = recs.get(pn, {}).get("description", "")
+        desc = _desc_of(pn, _rec_desc(recs))
         moved = vrev is not None and str(srev).strip().isdigit() and int(srev) != vrev
         # Anything mergeable is selectable. A part whose content differs
         # without a REV bump CAN be merged -- it replaces the frozen copy, and
@@ -918,7 +987,7 @@ def render_release_index(d, recs, export, thumbs, page) -> str:
     tree_html = _tree_html(
         _tree_rows(recs, roots),
         href=lambda r: f"{PAGES}/{r[1]}.html" if r[1] in recs else None,
-        describe=lambda r: recs.get(r[1], {}).get("description", ""),
+        describe=lambda r: _desc_of(r[1], _rec_desc(recs)),
         label_of=lambda r: r[1] if r[1] in recs else f"{r[1]} (not in this release)",
     )
 
@@ -933,7 +1002,7 @@ def render_release_index(d, recs, export, thumbs, page) -> str:
         trows.append(
             f'<tr><td>{mini}</td>'
             f'<td class="pn"><a href="{PAGES}/{_esc(pn)}.html">{_esc(pn)}</a></td>'
-            f'<td>{_esc(r.get("description"))}</td>'
+            f'<td>{_esc(_desc_of(pn, _rec_desc(recs)))}</td>'
             f'<td>{_esc(r.get("material"))}</td>'
             f'<td class="num" data-sort="{wnum.group(0) if wnum else ""}">{_esc(w)}</td>'
             f'<td class="num">{_esc(r.get("rev"))}</td>'
@@ -950,7 +1019,7 @@ def render_release_index(d, recs, export, thumbs, page) -> str:
             f'<article class="card"><div class="thumb">'
             f'<a href="{PAGES}/{_esc(pn)}.html">{img}</a></div>'
             f'<h3><a href="{PAGES}/{_esc(pn)}.html">{_esc(pn)}</a></h3>'
-            f'<p class="desc">{_esc(r.get("description") or "")}</p>'
+            f'<p class="desc">{_esc(_desc_of(pn, _rec_desc(recs)))}</p>'
             f'<table class="kv">{_meta_rows(r)}</table></article>'
         )
 
@@ -1009,6 +1078,17 @@ def _design_hashes(rec: dict) -> dict:
 # quotes/ and each printing the same parse error is not a report, it is noise.
 _OFFERS = [{}]
 
+# The lots, beside the offers and loaded in the same breath: a set is priced
+# as a set and belongs to no single part number, so it cannot live in `_OFFERS`
+# -- see `quotes.load`.
+_LOTS = [[]]
+
+# Beside the offers, and for the same reason: {pn: SolidWorks configuration},
+# loaded once per run. A handful of parts record their cut length only there --
+# `SC-0245` with `config: SC-0245-12FT` -- and pricing them needs it. See
+# `partnum.length_of`.
+_CONFIGS = [{}]
+
 
 def _vault_lookup(hist: dict):
     """
@@ -1035,7 +1115,71 @@ def _money(v, cur: str) -> str:
     return "&mdash;" if v is None else (f"{v:,.2f} {cur}" if cur else f"{v:,.2f}")
 
 
-def render_offers(pn, rev, offers) -> str:
+def render_lots(pn, rev, lots) -> str:
+    """
+    The sets this part is sold inside, as a table under the Quotes one.
+
+    Its own table rather than a row in the offers table, because a lot is not
+    an offer for this part: the price on it buys several other parts too, and a
+    figure in a `price breaks` column that you cannot pay for one of these
+    would be the most misleading number on the page. What it shows instead is
+    the set -- what is in it, what the set costs -- and leaves the arithmetic
+    to a costing, which is the only place a set can honestly be turned into a
+    number for one part.
+
+    Sets that do not cover this revision are listed and labelled, for the same
+    reason offers that do not are: it is the case where you most need to know
+    the price exists.
+    """
+    from . import quotes as quotesmod
+
+    s = quotesmod.sort_lots(lots, pn, rev, date.today())
+    if not s:
+        return ""
+    rows = []
+    for group, why in ((s.live, ""), (s.superseded, "superseded"),
+                       (s.expired, "expired"), (s.future, "not yet"),
+                       (s.other_rev, "other revision")):
+        for lot in group:
+            q = lot.quote
+            breaks = ", ".join(f"{qy:g}+ @ {p:,.4g}" for qy, p in lot.breaks)
+            holds = ", ".join(
+                f'{i.qty:g}&times; <a href="{_esc(i.pn)}.html">{_esc(i.pn)}</a>'
+                f' <span class="flag">{_esc(i.supplies)}</span>'
+                for i in lot.items)
+            note = {
+                "": "",
+                "superseded": "a later quote for this set replaced it",
+                "expired": f"ran out {_esc(q.valid_through)}",
+                "not yet": f"issued {_esc(q.issued)}, after this date",
+                "other revision": f"the set is not a price for V{_esc(rev)} of "
+                                  "this part",
+            }[why]
+            note = " &middot; ".join(x for x in (_esc(lot.notes), note,
+                                                 _esc(q.reference)) if x)
+            rows.append(
+                ("<tr>" if not why else '<tr class="stale-offer">')
+                + f'<td class="pn">{_esc(lot.label)}</td>'
+                f"<td>{_esc(q.vendor)}</td>"
+                f'<td class="num">{lot.qty_of(pn):g}</td>'
+                f"<td>{holds}</td>"
+                f'<td class="num">{lot.moq:g}</td>'
+                f'<td>{_esc(lot.lead) or "&mdash;"}</td>'
+                f"<td>{_esc(breaks)}</td>"
+                f'<td class="note">{note}</td>'
+                f'<td class="note">{_esc(q.where)}</td></tr>')
+    return f"""<h3>Sold in a set</h3>
+<p class="same">{len(s.live)} live set(s) hold this part. <b>The price is for the
+whole set</b> and does not divide &mdash; a costing buys whole sets when that is
+cheaper than buying the parts, and says so; it never invents a per-part share of
+a set price.</p>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>set</th><th>vendor</th><th>per set</th><th>the set holds</th><th>moq</th>
+<th>lead</th><th>price per set</th><th></th><th>file</th>
+</tr></thead><tbody>{"".join(rows)}</tbody></table></div>"""
+
+
+def render_offers(pn, rev, offers, configs=None, lots=None) -> str:
     """
     Who sells this part, at what price, for which revisions.
 
@@ -1051,14 +1195,25 @@ def render_offers(pn, rev, offers) -> str:
     vendor is right there in the file under another revision -- and that is
     the case where you most need to know a quote exists, because it is the one
     where somebody has to decide whether the change mattered.
+
+    A cut-to-length part is asked about through `offers_for`, so `SC-0298-18FT`
+    shows the price it gets from the per-foot quote on `SC-0298`. Testing
+    `offers.get(pn)` instead would give every length variant in the tree a page
+    with no Quotes section at all, which is the same silence in a different
+    place -- the price is on file, nobody typed it against this number.
     """
-    lst = offers.get(pn) or []
-    if not lst:
-        return ""
     from . import quotes as quotesmod
 
+    cfg = (configs or {}).get(pn)
+    lst = quotesmod.offers_for(offers, pn, cfg)
+    # A part nobody quoted on its own may still be sold inside a set, and that
+    # is exactly the part whose page would otherwise say nothing about price.
+    sets = render_lots(pn, rev, lots)
+    if not lst:
+        return f'<h2 id="quotes">Quotes</h2>{sets}' if sets else ""
+
     day = date.today()
-    s = quotesmod.sort_offers(offers, pn, rev, day)
+    s = quotesmod.sort_offers(offers, pn, rev, day, cfg)
     # Usable first, then the reasons, each labelled with WHY it is not a
     # price. One table, because "who sells this" has one answer and the
     # qualifications belong beside it rather than in three tables you have to
@@ -1071,7 +1226,13 @@ def render_offers(pn, rev, offers) -> str:
     for group, why in groups:
         for o in sorted(group, key=lambda x: min((p for _q, p in x.breaks), default=0.0)):
             q = o.quote
-            breaks = ", ".join(f"{qy:g}+ @ {p:,.4g}" for qy, p in o.breaks)
+            # A derived offer's quantities are pieces where the vendor's were
+            # feet, so they come out fractional. Two places, because
+            # `5.55556+` reads as a defect rather than as an 18 ft cut off a
+            # 100 ft break.
+            breaks = ", ".join(
+                (f"{qy:,.2f}+ @ {p:,.4g}" if o.stock else f"{qy:g}+ @ {p:,.4g}")
+                for qy, p in o.breaks)
             sku = (f'<a href="{_esc(o.url)}">{_esc(o.sku or "link")}</a>'
                    if o.url else _esc(o.sku))
             valid = (f"{_esc(q.issued or '?')} &rarr; "
@@ -1089,7 +1250,11 @@ def render_offers(pn, rev, offers) -> str:
             # about the quote that ran out. The part's own note goes first:
             # "without mods -- pricing is for no holes" is the whole reason
             # two rows from one vendor are two prices and not a mistake.
+            # A price nobody typed says so, first. It is the one row on the
+            # page whose number cannot be found by opening the quote file and
+            # looking for this part number.
             note = " · ".join(x for x in (_esc(o.notes), note,
+                                          (o.stock.describe() if o.stock else ""),
                                           _esc(q.reference)) if x)
             rows.append(
                 ("<tr>" if not why else '<tr class="stale-offer">')
@@ -1142,17 +1307,48 @@ quote is one priced document from one vendor on one day, for the revisions it
 names. They are read at the moment a page is written, and they are <b>not</b>
 in the vault &mdash; a price is not a revision, it changes without the part
 changing, and freezing it write-once would mean a new revision of a bolt every
-time a quote expired.</p>"""
+time a quote expired.</p>
+{sets}"""
 
 
-def render_rollup(pn, rev, lookup, offers) -> str:
+def _plain_desc(lookup):
+    """
+    `(pn, rev) -> description`, unescaped, for anything that is not HTML.
+
+    The roll-up's own `desc` escapes on the way out because it lands in a
+    table cell; the breakdown's descriptions land in a JSON blob and are escaped
+    by the browser when it draws them, so escaping here would put `&amp;` in a
+    tooltip. Same lookup, one round of escaping each, applied where the text
+    actually goes.
+    """
+    def describe(cpn, crev=None):
+        own = (lookup(cpn, crev) or {}).get("description") or ""
+        if own:
+            return own
+        return _desc_of(cpn, lambda p: (lookup(p, None) or {}).get("description") or "")
+
+    return describe
+
+
+def render_rollup(pn, rev, lookup, offers, lots=None) -> str:
     """
     Weight and cost for one revision, rolled up through its pinned BOM.
 
     Static: it is arithmetic over records already on disk, so it belongs in the
-    generated page rather than behind a server. The cost is for a build of ONE
-    -- quantity breaks make other quantities a different question, and that one
-    is the command line's (`slimpdm cost <pn> --qty N`).
+    generated page rather than behind a server.
+
+    **Weight and money are one section, not two.** They are the same tree with a
+    different number on each line, so the breakdown block below carries both and
+    a switch decides which the map, the tree and the two tables are about -- see
+    `breakdown`. The detailed cost table stays underneath it in HTML, because
+    "who do I buy this from, and when does it turn up" is a different question
+    from "where is the money", and it is the one you print.
+
+    **A generated page carries a LADDER of build quantities**, every rung a real
+    costing: cost does not scale, so a page that multiplied a one-off total by
+    ten would be wrong in exactly the place this tool exists to be right about.
+    Any quantity that is not a rung is the server's (`/cost/<pn>`) or the
+    command line's (`slimpdm cost <pn> --qty N`).
     """
     from . import quotes as quotesmod, rollup as rollupmod
 
@@ -1160,7 +1356,6 @@ def render_rollup(pn, rev, lookup, offers) -> str:
     if not node.children:
         return ""      # a leaf part rolls up to itself; the table already says so
 
-    own, rolled = node.own, node.rolled
     diff = rollupmod.discrepancy(node)
     gap = ""
     if diff is not None and abs(diff) > 0.05:
@@ -1173,35 +1368,79 @@ def render_rollup(pn, rev, lookup, offers) -> str:
                  "at all, so the roll-up is a lower bound.</p>"
                  if node.unknown else "")
 
-    wrows = "".join(
-        f'<tr><td class="pn"><a href="{_esc(cpn)}.html">{_esc(cpn)}</a></td>'
-        f'<td class="num">{q:g}</td>'
-        f'<td class="num">{"&mdash;" if v is None else format(v, ".3f")}</td>'
-        f"<td>{'assembly' if is_asm else ('MISSING' if miss else '')}</td></tr>"
-        for cpn, crev, q, v, is_asm, miss in rollupmod.direct(node)
-    )
-    heavy = "".join(
-        f'<tr><td class="pn"><a href="{_esc(cpn)}.html">{_esc(cpn)}</a></td>'
-        f'<td class="num">{q:g}</td><td class="num">{v:.3f}</td></tr>'
-        for cpn, q, v in rollupmod.contributors(node, 10)
-    )
+    # A part number is a handle, not a name, and a column of thirty of them
+    # asks you to know all thirty by heart. `lookup` has the record already --
+    # it is what the roll-up walked -- so the description costs nothing here.
+    def desc(cpn, crev=None):
+        own = (lookup(cpn, crev) or {}).get("description") or ""
+        if own:
+            return _esc(own)
+        # No description of its own: a cut length borrows the stock's, by the
+        # same rule every other table on the site follows.
+        return _esc(_desc_of(
+            cpn, lambda p: (lookup(p, None) or {}).get("description") or ""))
+
+    # Every rung of the ladder, costed here. The first is the build of one the
+    # detailed table below is written for; the rest are what the switch on the
+    # breakdown offers. See `breakdown.ladder`.
+    rungs = breakdown.ladder(node, offers, lots, _CONFIGS[0])
 
     cost_html = ""
-    if offers:
-        c = quotesmod.cost(node, 1.0, offers)
+    c = rungs[0][1] if rungs else None
+    cur = quotesmod.currency_of(offers, lots)
+    if c is not None:
         lines, grand = c.lines, c.total
-        cur = quotesmod.currency_of(offers)
         priced = [ln for ln in lines if ln.total is not None]
         crows = "".join(
             f'<tr><td class="pn">{_esc(ln.label)}</td>'
+            f"<td>{desc(ln.pn, ln.rev)}</td>"
             f'<td class="num">{ln.qty:g}</td>'
-            f'<td class="num">{ln.bought:g}</td>'
+            f'<td class="num">{ln.bought:,.2f}</td>'
             f'<td class="num">{_money(ln.total, cur)}</td>'
+            # Only where a minimum forced it. Repeating the same figure in two
+            # columns on every ordinary line teaches you to stop reading both.
+            + f'<td class="num">{_money(ln.outlay, cur) if ln.forced else ""}</td>'
             f'<td>{_esc(ln.offer.lead) or "&mdash;"}</td>'
             f"<td>{_esc(ln.offer.vendor)}</td>"
-            f'<td class="note">{_esc(ln.offer.quote.describe())}</td></tr>'
-            for ln in priced[:15]
+            f'<td class="note">{_esc(ln.offer.quote.describe())}'
+            + (f" &middot; {_esc(ln.offer.stock.describe())}"
+               if ln.offer.stock else "")
+            + (f" &middot; {ln.from_lot:g} more came from "
+               f"<b>{_esc(ln.lot.label)}</b>" if ln.from_lot > 1e-9 else "")
+            + "</td></tr>"
+            for ln in priced
         )
+        # The sets, above the parts: a set is a purchase and the parts inside
+        # it are not, so a table of lines that quietly omitted the money spent
+        # on kits would not add up to the total beside it.
+        lot_html = ""
+        if c.lots:
+            lrows = "".join(
+                f'<tr><td class="pn">{_esc(ll.label)}</td>'
+                f'<td class="num">{ll.count:g}</td>'
+                f'<td>{_esc(", ".join(f"{q:g}x {p}" for p, _r, q in ll.supplied))}'
+                + (f'<br><span class="note">spare: '
+                   + _esc(", ".join(f"{q:g}x {p}" for p, q in ll.spare))
+                   + "</span>" if ll.spare else "")
+                + f'</td><td class="num">{_money(ll.total, cur)}</td>'
+                f'<td class="num">{_money(ll.outlay, cur) if ll.forced else ""}</td>'
+                f'<td>{_esc(ll.lot.lead) or "&mdash;"}</td>'
+                f"<td>{_esc(ll.vendor)}</td>"
+                f'<td class="note">{_esc(ll.lot.quote.describe())}</td></tr>'
+                for ll in c.lots)
+            saved = c.lot_saving
+            how = (f"{_money(saved, cur)} less than those parts loose"
+                   if saved > 0.005 else
+                   (f"{_money(-saved, cur)} <b>more</b> than those parts would "
+                    "cost loose &mdash; taken because nothing else prices all "
+                    "of them" if saved < -0.005 else "the same either way"))
+            lot_html = f"""<h4>Bought as sets</h4>
+<p class="same">{len(c.lots)} set(s), {how}. A set is priced as a set; whole ones
+are bought, and anything they do not cover is bought part by part below.</p>
+<div class="wrap"><table class="grid-t"><thead><tr>
+<th>set</th><th>sets</th><th>covers</th><th>cost, this build</th><th>to buy</th>
+<th>lead</th><th>vendor</th><th>quote</th>
+</tr></thead><tbody>{lrows}</tbody></table></div>"""
         missing = ""
         for items, why in (
             (c.unpriced, f"of {len(lines)} parts have no quote at all, so this is "
@@ -1232,36 +1471,34 @@ def render_rollup(pn, rev, lookup, offers) -> str:
                      + (f" +{len(c.paced_by) - 4} more" if len(c.paced_by) > 4 else "")
                      + f" &mdash; all of it in hand by {_esc(c.ready_by())} if "
                      f"ordered {_esc(c.as_of)}.{bound}</p>")
+        # The two figures, and only where they differ. See quotes.Priced.
+        spend = (f' &middot; <b>{_money(c.outlay, cur)}</b> to buy, '
+                 f"{_money(c.overbuy, cur)} of it material this build does not "
+                 f"use" if c.overbuy > 0.005 else "")
         cost_html = f"""<h4>Cost and lead, one build</h4>
 {missing}
 <p class="same">priced parts total <b>{_money(grand, cur)}</b>
-({len(priced)} of {len(lines)})</p>
+({len(c.priced_lines)} of {len(lines)}){spend}</p>
 {sched}
+{lot_html}
 <div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>need</th><th>buy</th><th>cost</th><th>lead</th><th>vendor</th>
-<th>quote</th>
+<th>part</th><th>description</th><th>need</th><th>buy</th>
+<th>cost, this build</th><th>to buy</th><th>lead</th><th>vendor</th><th>quote</th>
 </tr></thead><tbody>{crows}</tbody></table></div>
 <p class="note">Quotes live on {_esc(c.as_of)}. An expired quote is not a cheap
 quote &mdash; it is left out of the total and named above. Lead times are the
-vendor's own, in calendar days, and the build takes the longest of them.</p>"""
+vendor's own, in calendar days, and the build takes the longest of them. The
+total is what this build <i>uses</i>; where a vendor minimum forces you to buy
+more, <b>to buy</b> says what the purchase order costs.</p>"""
 
+    # No stats row of its own up here: the breakdown carries one that says the
+    # same things and keeps saying them as you switch measure, change the
+    # quantity or zoom into a branch. Two rows agreeing at load and diverging
+    # on the first click is worse than one.
     return f"""<h2>Roll-up</h2>
-<ul class="stats">
-  <li><b>{"&mdash;" if own is None else format(own, ".2f")}</b><span>lb, measured</span></li>
-  <li><b>{"&mdash;" if rolled is None else format(rolled, ".2f")}</b><span>lb, from the BOM</span></li>
-  <li><b>{len(rollupmod.flatten(node))}</b><span>distinct parts</span></li>
-</ul>
 {gap}{unweighed}
-<h4>Its own BOM lines, heaviest first</h4>
-<div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>qty</th><th>lb</th><th></th>
-</tr></thead><tbody>{wrows}</tbody></table></div>
-<h4>Heaviest parts anywhere below it</h4>
-<p class="note">leaves only &mdash; a subassembly and its contents are not added
-together</p>
-<div class="wrap"><table class="grid-t"><thead><tr>
-<th>part</th><th>qty</th><th>lb</th>
-</tr></thead><tbody>{heavy}</tbody></table></div>
+{breakdown.render(node, rungs, _plain_desc(lookup), "%s.html", cur,
+                  "Where the weight and the money are")}
 {cost_html}"""
 
 
@@ -1272,18 +1509,24 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
         key = rec["_stem"]
         t = thumbs.get(key)
         png = vault / rec["_patch"] / f"{key}.png"
-        hero = (f'<div class="hero"><a href="{_rel(png, page)}">'
-                f'<img src="{_rel(t, page)}" alt=""></a></div>'
-                if t and png.exists() else "")
+        png_url = _art(png, page, "png") if png.exists() else None
+        # The thumbnail is ours and always local; only what it links TO can be
+        # somewhere else. A hero with no full-size to open is still a hero.
+        hero = (f'<div class="hero">'
+                + (f'<a href="{png_url}">' if png_url else "")
+                + f'<img src="{_rel(t, page)}" alt="">'
+                + ("</a>" if png_url else "") + "</div>") if t else ""
         # The vault names blobs by part number and revision, not by the source
         # filename: HHCS.SLDPRT backs three part numbers, so the original name
         # cannot identify a revision. `files[].name` records the original for
         # `fetch` to restore; here only the suffix is used.
+        blobs = [(f, vault / rec["_patch"] / (key + Path(f["name"]).suffix))
+                 for f in rec.get("files", [])]
         links = " ".join(
-            f'<a href="{_rel(vault / rec["_patch"] / (key + Path(f["name"]).suffix), page)}">'
-            f'{_esc(_ext_label(f["name"]))}</a>'
-            for f in rec.get("files", [])
-            if (vault / rec["_patch"] / (key + Path(f["name"]).suffix)).exists()
+            f'<a href="{u}">{_esc(_ext_label(f["name"]))}</a>'
+            for f, u in ((f, _art(b, page, f.get("role", "")) if b.exists() else None)
+                         for f, b in blobs)
+            if u
         )
         if older is None:
             change = '<p class="same">first frozen revision</p>'
@@ -1294,8 +1537,9 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
                       if diff else
                       f'<p class="same">design files identical to V{older["_rev"]}</p>')
         pdf = vault / rec["_patch"] / f"{key}.pdf"
-        pdf_html = (f'<iframe class="pdf" src="{_pdf_src(pdf, page)}" title="{_esc(key)}"></iframe>'
-                    if pdf.exists() else "")
+        pdf_url = _pdf_src(pdf, page) if pdf.exists() else None
+        pdf_html = (f'<iframe class="pdf" src="{pdf_url}" '
+                    f'title="{_esc(key)}"></iframe>' if pdf_url else "")
         bom_html = ""
         if rec.get("bom"):
             # Follows the PINNED child revisions, so this is the tree as this
@@ -1304,9 +1548,10 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
             bom_html = "<h4>Bill of materials</h4>" + _tree_html(
                 rows,
                 href=lambda r: f"{r[1]}.html" if r[1] in (hist or {}) else None,
-                describe=lambda r: next(
+                describe=lambda r: (next(
                     (x.get("description", "") for x in (hist or {}).get(r[1], [])
-                     if x["_rev"] == r[2]), ""),
+                     if x["_rev"] == r[2]), "")
+                    or _desc_of(r[1], _hist_desc(hist))),
                 label_of=lambda r: f'{r[1]} V{r[2]}' if r[2] is not None else str(r[1]),
             )
         blocks.append(f"""<div class="rev">
@@ -1323,12 +1568,13 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
     rollup_html = ""
     try:
         rollup_html = render_rollup(pn, revs[0]["_rev"], _vault_lookup(hist or {}),
-                                    _OFFERS[0])
+                                    _OFFERS[0], _LOTS[0])
     except Exception as exc:
         print(f"  {pn}: roll-up skipped -- {exc}")
 
     # Who sells it, for the latest revision -- same reasoning as the roll-up.
-    offers_html = render_offers(pn, revs[0]["_rev"], _OFFERS[0])
+    offers_html = render_offers(pn, revs[0]["_rev"], _OFFERS[0], _CONFIGS[0],
+                                _LOTS[0])
     # The cost link belongs to the PAGE, not to the roll-up, and used to be
     # emitted inside it. A purchased part has no roll-up, so the one kind of
     # part you would want to cost at a quantity was the one kind that could
@@ -1342,6 +1588,7 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
     if used:
         rows = "".join(
             f'<tr><td class="pn"><a href="{_esc(u)}.html">{_esc(u)}</a></td>'
+            f"<td>{_esc(_desc_of(u, _hist_desc(hist)))}</td>"
             f'<td class="num">V{_esc(ur)}</td>'
             f'<td class="num">{_esc(q)}</td>'
             f'<td class="num">V{_esc(cr)}</td></tr>'
@@ -1352,7 +1599,8 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
             'pins this part &mdash; "pinned" is which revision of it that parent '
             'was built from.</p>'
             '<div class="wrap"><table class="grid-t"><thead><tr>'
-            "<th>assembly</th><th>at</th><th>qty</th><th>pinned</th>"
+            "<th>assembly</th><th>description</th><th>at</th><th>qty</th>"
+            "<th>pinned</th>"
             f"</tr></thead><tbody>{rows}</tbody></table></div>"
         )
     else:
@@ -1360,7 +1608,7 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
     body = f"""<a class="back" href="index.html">&larr; vault</a>
 {_flip(prev, next_)}
 <h1>{_esc(pn)}</h1>
-<p class="sub">{_esc(revs[0].get("description") or "")} &middot; {len(revs)} revision(s)</p>
+<p class="sub">{_esc(_desc_of(pn, _hist_desc(hist)))} &middot; {len(revs)} revision(s)</p>
 {_open_slot(revs[0])}
 {cost_link}
 {quote_link}
@@ -1370,7 +1618,9 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
 <h2>History</h2>
 {"".join(blocks)}
 {_flip(prev, next_)}"""
-    return _page(f"{pn} - revisions", body, _flip_script(prev, next_) + SORT_JS)
+    return _page(f"{pn} - revisions", body,
+                 _flip_script(prev, next_) + SORT_JS
+                 + (breakdown.JS if 'class="bd"' in body else ""))
 
 
 def render_patches(vault: Path, page: Path) -> str:
@@ -1380,12 +1630,19 @@ def render_patches(vault: Path, page: Path) -> str:
     This is the view a flat vault could not offer at all -- 175 revisions
     frozen in one act left no record of the act.
     """
+    # A patch records `pn` and `rev` and nothing about what the part IS, so the
+    # descriptions come from the records themselves. `resolve` is cached, so
+    # this is a dictionary lookup rather than a second walk of the vault --
+    # and a list of 174 bare part numbers is exactly the list that needs them.
+    said = {pn: (r.record.get("description") or "")
+            for (pn, _rev), r in vaultmod.resolve(vault).items()}
     blocks = []
     for patch in reversed(vaultmod.patch_dirs(vault)):
         meta = vaultmod.patch_meta(patch)
         revs = meta.get("revisions") or []
         rows = "".join(
             f'<tr><td class="pn"><a href="{_esc(r.get("pn"))}.html">{_esc(r.get("pn"))}</a></td>'
+            f'<td>{_esc(_desc_of(r.get("pn"), said.get))}</td>'
             f'<td class="num">V{_esc(r.get("rev"))}</td>'
             f'<td>{_esc(r.get("source"))}</td></tr>'
             for r in sorted(revs, key=lambda r: str(r.get("pn")))
@@ -1405,7 +1662,7 @@ def render_patches(vault: Path, page: Path) -> str:
   <details class="parts">
     <summary>{len(revs)} part(s)</summary>
     <div class="wrap"><table class="grid-t">
-    <thead><tr><th>part</th><th>rev</th><th>source</th></tr></thead>
+    <thead><tr><th>part</th><th>description</th><th>rev</th><th>source</th></tr></thead>
     <tbody>{rows}</tbody></table></div>
   </details>
 </div>""")
@@ -1429,9 +1686,16 @@ def _cheapest(pn: str, rev) -> tuple:
     """
     from . import quotes as quotesmod
 
-    if not _OFFERS[0].get(pn):
+    cfg = _CONFIGS[0].get(pn)
+    if not quotesmod.offers_for(_OFFERS[0], pn, cfg):
+        # Sold only inside a set. A blank here would read as "nobody quoted
+        # it", which is the one thing it is not -- and there is no unit price
+        # to put in this column, because that is what a set means.
+        if quotesmod.lots_for(_LOTS[0], pn, rev):
+            return ('<span class="flag" title="priced only as part of a set">'
+                    "set</span>", "-0.5")
         return "", ""
-    s = quotesmod.sort_offers(_OFFERS[0], pn, rev)
+    s = quotesmod.sort_offers(_OFFERS[0], pn, rev, None, cfg)
     if s.live:
         low = min(min(p for _q, p in o.breaks) for o in s.live)
         return f"{low:,.4g}", f"{low}"
@@ -1455,7 +1719,7 @@ def _who(pn: str, rev) -> tuple:
     """
     from . import quotes as quotesmod
 
-    live = quotesmod.supplying(_OFFERS[0], pn, rev)
+    live = quotesmod.supplying(_OFFERS[0], pn, rev, None, _CONFIGS[0].get(pn))
     if not live:
         return "", ""
     best = min(live, key=lambda o: min(p for _q, p in o.breaks))
@@ -1479,10 +1743,11 @@ def _quote_count(pn: str, rev) -> tuple:
     """
     from . import quotes as quotesmod
 
-    all_of = _OFFERS[0].get(pn) or []
+    cfg = _CONFIGS[0].get(pn)
+    all_of = quotesmod.offers_for(_OFFERS[0], pn, cfg)
     if not all_of:
         return "", "0"
-    live = len(quotesmod.supplying(_OFFERS[0], pn, rev))
+    live = len(quotesmod.supplying(_OFFERS[0], pn, rev, None, cfg))
     cls = "" if live else ' class="miss"'
     return (f'<a{cls} href="{_esc(pn)}.html#quotes" '
             f'title="quotes on file, and how many are a price today">'
@@ -1504,7 +1769,8 @@ def _soonest(pn: str, rev) -> tuple:
     """
     from . import quotes as quotesmod
 
-    quick = quotesmod.soonest(quotesmod.supplying(_OFFERS[0], pn, rev))
+    quick = quotesmod.soonest(
+        quotesmod.supplying(_OFFERS[0], pn, rev, None, _CONFIGS[0].get(pn)))
     if quick is None:
         return "", "999999"
     return quick.lead, f"{quick.lead_days}"
@@ -1537,7 +1803,7 @@ def render_vault_index(hist, vault, page, thumbs) -> str:
         rows.append(
             f'<tr><td>{mini}</td>'
             f'<td class="pn"><a href="{_esc(pn)}.html">{_esc(pn)}</a></td>'
-            f'<td>{_esc(latest.get("description"))}</td>'
+            f'<td>{_esc(_desc_of(pn, _hist_desc(hist)))}</td>'
             f'<td>{_esc(latest.get("material"))}</td>'
             f'<td class="num" data-sort="{wnum.group(0) if wnum else ""}">{_esc(w)}</td>'
             f'<td class="num" data-sort="{buy[1]}">{buy[0]}</td>'
@@ -1608,11 +1874,16 @@ def run(directory: str, out: str | None = None, thumb: int = 400,
     for prob in configmod.load(force=True).get("_problems") or []:
         print(f"  config: {prob}")
 
-    _OFFERS[0], vproblems = quotesmod.load()
+    _OFFERS[0], _LOTS[0], vproblems = quotesmod.load()
+    from . import api as _api
+
+    _CONFIGS[0] = _api.part_configs()
     for prob in vproblems:
         print(f"  quotes: {prob}")
     if _OFFERS[0]:
         print(f"  vendor prices for {len(_OFFERS[0])} part number(s)")
+    if _LOTS[0]:
+        print(f"  {len(_LOTS[0])} set(s) priced as a set")
 
     if vault_mode:
         hist = load_vault(d)

@@ -156,10 +156,11 @@ def classify(directory: Path, rec: dict) -> tuple:
         #
         # Only NEW revisions are held to it. A revision already in the vault is
         # already frozen, and re-staging it is not the moment to relitigate.
-        # A KiCAD part IS its zip -- there is no STEP or drawing PDF that
-        # could be missing, so the gate that exists to stop an incomplete
-        # SolidWorks revision being frozen does not apply to it.
-        if rec.get("kind") != "kicad" and not any(
+        # A KiCAD part IS its zip and a kit IS its definition file -- there
+        # is no STEP or drawing PDF that could be missing, so the gate that
+        # exists to stop an incomplete SolidWorks revision being frozen does
+        # not apply to either.
+        if rec.get("kind") not in ("kicad", "kit") and not any(
             f.get("role") in derived_roles() for f in files
         ):
             return NO_DERIVATIVES, f"V{rev} has only {', '.join(sorted({f.get('role','?') for f in files}))}"

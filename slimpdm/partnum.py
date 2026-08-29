@@ -20,7 +20,15 @@ CUT_RE = re.compile(r"^(?P<stem>.+)-CUT(?P<n>\d+(?:\.\d+)?)(?P<unit>IN|MM|CM|FT)
 
 # Feet per unit. Duplicated in schema.json for documentation; this is the
 # authority at runtime.
-FEET_PER = {"FT": 1.0, "IN": 1.0 / 12.0, "CM": 1.0 / 30.48, "MM": 1.0 / 304.8}
+#
+# `M` is here for QUOTES and not for part numbers. A vendor sells an 89 m coil
+# and that is what their invoice says, so `unit: m` has to be writable or the
+# file records a conversion somebody did in their head; but `LENGTH_RE` keeps
+# its own `IN|MM|CM|FT` alternation, so no part number ends in `-9M` and the
+# ambiguity against `MM` never arises. The two sets are deliberately not the
+# same set -- converting between them is the whole job.
+FEET_PER = {"FT": 1.0, "IN": 1.0 / 12.0, "CM": 1.0 / 30.48, "MM": 1.0 / 304.8,
+            "M": 1.0 / 0.3048}
 
 
 class VersionedName(NamedTuple):
@@ -76,6 +84,37 @@ def parse_length_variant(pn: str) -> Optional[StockOf]:
     unit = m.group("unit").upper()
     qty = float(m.group("n")) * FEET_PER[unit]
     return StockOf(m.group("stem"), round(qty, 6), "ft")
+
+
+def length_of(pn: str, config=None) -> Optional[StockOf]:
+    """
+    The stock and length a part is cut from, from its number or its CONFIG.
+
+    `parse_length_variant` reads the part number and nothing else, which is
+    right: the `-{n}{unit}` suffix is the convention and a number that says
+    `-18FT` means it. But SolidWorks also records the cut in the configuration
+    name, and three parts in the real vault carry it only there --
+    `SC-0245` with `config: SC-0245-12FT`, and `finish: CUT TO LENGTH` beside
+    it. The part IS twelve feet of wire rope; the number simply does not say
+    so, and pricing it as one foot because of that is wrong by twelve times.
+
+    **The config only speaks when it names a length variant of THIS part
+    number.** `SC-0245` / `SC-0245-12FT` is the part telling us its own cut;
+    `SC-0245` / `Default`, or a config naming some other part, says nothing and
+    is ignored. That check is what keeps this from turning every configuration
+    name in the tree into a claim about length.
+
+    The part number still wins where it has one. A number that says `-18FT`
+    and a config that says something else is a disagreement, and the
+    convention is the documented authority.
+    """
+    direct = parse_length_variant(pn)
+    if direct is not None:
+        return direct
+    if not config:
+        return None
+    cut = parse_length_variant(str(config))
+    return cut if cut is not None and cut.pn == pn else None
 
 
 WEIGHT_RE = re.compile(r"^\s*(?P<v>-?\d+(?:\.\d+)?)\s*(?P<u>[A-Za-z]+)?\s*$")

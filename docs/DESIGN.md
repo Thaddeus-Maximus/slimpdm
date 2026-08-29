@@ -24,7 +24,7 @@ Takes an assembly or a part `<input-file>`. Writes to `<output-dir>`:
 - `<part>.json` per **part number** — metadata, BOM, rev
 - `EXPORT.json` — what was exported, the source file's sha256, and every problem found
 
-A part's `rev` is the **configuration's** REV, per the versioning unit. A drawing's title block resolves `$PRPSHEET:"REV"` against the **document**, so when a part carries both and they differ, the PDF and the record shipped beside it state different revisions — measured on SC-0250, whose drawing printed REV 6 while its record said 5. `props --apply --rev N` stamps the configuration level and leaves the document level alone, which is how they drift apart. The compile records `rev_doclevel` when they disagree and `compare` blocks on its presence: which one is real is a question for whoever owns the part, not something to pick by rule.
+A part's `rev` is the **configuration's** REV, per the versioning unit. A drawing's title block resolves `$PRPSHEET:"REV"` against the **document**, so when a part carries both and they differ, the PDF and the record shipped beside it state different revisions — measured on SC-0250, whose drawing printed REV 6 while its record said 5. `props --apply --rev N` stamps the configuration level and leaves the document level alone, which is how they drift apart. The compile records `rev_doclevel` when they disagree and `compare` blocks on its presence: which one is real is a question for whoever owns the part, not something to pick by rule. Measured on `build/FULL`, 34 of 184 records carried the split, every one of them a configuration at 6 against a document still at 5 — a bulk symptom, not 34 judgement calls. `prune` is the standing answer: it deletes the document level outright, so there is only ever one value to read. It writes no values at all, which is what keeps it from flattening the configuration revisions it exists to protect.
 
 The closure is built by two passes run to a **fixed point**: a component walk (`GetComponents`) and a dependency scan (`GetDocumentDependencies2`). Neither subsumes the other, and each discovers work for the other — an assembly reached only through an in-context reference still has a BOM to walk. Running them once each left `SC-A029`, a real subassembly, indexed with no `bom` at all and reported no problem while doing it.
 
@@ -53,8 +53,9 @@ Artifacts are rendered from the staging copies, not from the CAD tree, so a stra
 |---|---|---|
 | `WATERMARK` | `--watermark`, empty by default | same |
 | `CHECKED BY`, `CHECKED DATE` | cleared | cleared |
-| `RELEASED BY`, `DRAWN BY` | the initials | cleared |
-| `RELEASED DATE`, `DRAWN DATE` | `--release-date` or today, as `DDMONYYYY` | cleared |
+| `ENGINEER`, `ENGINEER CHECKED DATE` | cleared | cleared |
+| `RELEASED BY`, `DRAFTED BY`, `DRAWN BY` | the initials | cleared |
+| `RELEASED DATE`, `DRAFTED DATE`, `DRAWN DATE` | `--release-date` or today, as `DDMONYYYY` | cleared |
 
 **An empty watermark is what makes a PDF a release.** The drawings ship carrying "NOT RELEASED — NOT FOR PRODUCTION" and clearing it is the release act; setting it to anything else stamps that instead, for the builds that are not releases (`PRELIMINARY`, `FOR QUOTE`).
 
@@ -68,7 +69,9 @@ Three of these are decisions rather than mechanics:
 - **Cleared rather than left alone when omitted.** Measured on SC-0250: an untouched render prints the *blank drawing's* placeholders — `AAA` and `DDMONYYYY` — into the DRAWN row, where they read as a real signature to whoever holds the paper. Blank reads as unreleased, which is what a re-render is.
 - **`CHECKED BY` is cleared, not filled with the releaser's initials** as it was under the InvenTree macro. The drawings carry both pairs and they are different claims: checking asserts a review a build has no way to know happened. The field prints blank for someone to sign.
 
-Both name sets are written because both are in use — on the current sheet format the DRAWN row is fed by `RELEASED BY`/`RELEASED DATE`, while older formats read `DRAWN BY`/`DRAWN DATE`. `Set2` creates a property that is absent, so writing all seven costs nothing on a drawing that uses four of them.
+Three name sets are written because the drawings carry three. Counted over all 130 drawings in `cad/`: `DRAFTED BY`/`DRAFTED DATE` on 95, `RELEASED BY`/`RELEASED DATE` on 35, `DRAWN BY`/`DRAWN DATE` on **none**. The two live spellings partition the set exactly — no drawing has both — and only `RELEASED` was being written, so the 95 older drawings printed whatever date was saved into the file (`02SEP2025`, `20JAN2026`, `00MON0000`) on every release, under a title block that had just been told a different one. `DRAWN` is kept despite matching nothing today: `Set2` creates a property that is absent, so an unused name costs one write into a document that is closed without saving, while a missing one costs a wrong date on paper.
+
+`ENGINEER` and `ENGINEER CHECKED DATE` are cleared for the reason `CHECKED BY` is — the same claim, about a review the build cannot know happened. They are cleared rather than left alone because what sits in them is `-` beside `0000-00-00`, on all 73 drawings that have them, and a zeroed date in a signature row reads as a filled field.
 
 The write is **not** wrapped in a blanket `except`, unlike the version it replaces. A failure there yields a PDF with "NOT RELEASED — NOT FOR PRODUCTION" across a released drawing, or an unstamped title block, and both look like ordinary output. It surfaces as a problem against the part instead.
 

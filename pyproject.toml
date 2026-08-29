@@ -10,7 +10,10 @@ requires-python = ">=3.11"
 # comtypes, not pywin32, and that is load-bearing -- GetPackAndGo is
 # unreachable through IDispatch::Invoke and works over the vtable. See
 # slimpdm/solidworks.py and docs/DECISIONS.md 14.5.
-dependencies = ["comtypes", "PyYAML", "Pillow"]
+# comtypes is Windows-only and only the SolidWorks half needs it. Marking it
+# lets the read-only half -- compare, site, publish, weight, cost, fetch --
+# install on Linux, which is what a server generating the published site is.
+dependencies = ["comtypes; sys_platform == 'win32'", "PyYAML", "Pillow"]
 
 [project.scripts]
 slimpdm = "slimpdm.cli:main"

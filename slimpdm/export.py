@@ -194,34 +194,74 @@ def _model_artifacts(sw, doc, pn, cfg, outdir, only, problems) -> list:
     return out
 
 
-def _components(sw, doc):
+# swComponentSuppressionState_e.swComponentSuppressed. The enum is sequential
+# and starts at the suppressed state, so 0 is the one value that means "not
+# in the product" -- 2 (fully resolved) and 3 (resolved lightweight) are both
+# present, and testing truthiness of the raw state would invert the answer.
+SUPPRESSED_STATE = 0
+
+
+def _is_suppressed(c, problems: list, where: str) -> bool:
     """
-    Direct children of an assembly as (path, configuration) pairs.
+    Whether a component is suppressed, asked two ways.
+
+    `IsSuppressed` is the direct question and works on this install.
+    `GetSuppression2` is the fallback: it returns the state enum, and only
+    `swComponentSuppressed` (0) means absent from the product.
+
+    On failure the component is treated as PRESENT and a problem is recorded.
+    That is the safe direction -- dropping a live part loses geometry, while
+    keeping a suppressed one only adds a record -- but it is never silent,
+    because a suppression check that quietly fails on every component is
+    indistinguishable from an assembly that suppresses nothing.
+    """
+    try:
+        return bool(props._m(c, "IsSuppressed"))
+    except Exception:
+        pass
+    try:
+        return int(props._m(c, "GetSuppression2")) == SUPPRESSED_STATE
+    except Exception as exc:
+        problems.append(f"{where}: suppression unreadable ({exc}); treated as present")
+        return False
+
+
+def _components(sw, doc, problems: list, where: str = ""):
+    """
+    Direct children of an assembly as (path, configuration) pairs, plus the
+    paths of the children that are SUPPRESSED.
 
     GetComponents(True) is top-level only -- children recurse through their own
     exported index, which is what makes `bom[].rev` pin the tree.
+
+    The suppressed set is returned rather than discarded because the dependency
+    scan needs it: `GetDocumentDependencies2` answers "what does this file
+    point at", not "what is in the product", and so reports suppressed
+    components like any other reference. Without the set to check against,
+    every component refused here is admitted there instead -- which is how 20
+    suppressed files (SC-0078, SC-0154, SC-0182 among them) reached a build
+    whose BOMs correctly excluded them.
 
     Raises rather than returning [] on failure. An empty list here is not a
     harmless nothing: it writes an index entry with no `bom`, which is a
     perfectly well-formed record of an assembly that contains nothing, and
     `fetch` would then materialize the root alone and call it complete.
     """
-    out = []
+    out, dead = [], set()
     # GetComponents is IAssemblyDoc and the elements arrive as bare IDispatch;
     # neither has the members used below until narrowed. See solidworks._cast.
     comps = _cast(doc, "IAssemblyDoc").GetComponents(True)
     for c in comps or []:
         c = _cast(c, "IComponent2")
-        try:
-            if bool(props._m(c, "IsSuppressed")):
-                continue
-        except Exception:
-            pass
         p = props._m(c, "GetPathName")
+        if not p:
+            continue
+        if _is_suppressed(c, problems, f"{where}{Path(str(p)).name}"):
+            dead.add(Path(str(p)))
+            continue
         cfg = props._m(c, "ReferencedConfiguration")
-        if p:
-            out.append((Path(str(p)), str(cfg or "Default")))
-    return out
+        out.append((Path(str(p)), str(cfg or "Default")))
+    return out, dead
 
 
 # SolidWorks' own "nothing set here" answers. They resolve to real-looking
@@ -320,6 +360,7 @@ def run(
     only: set | None = None,
     stamp=None,   # titleblock.Stamp -- see that module
     build_site: bool = True,
+    children: bool = True,
 ) -> int:
     root = paths.repo_root()
     recover_dirs = recover_dirs or []
@@ -389,6 +430,9 @@ def run(
         refs: dict = {}
         scanned: set = set()     # files whose dependencies have been scanned
         outside: dict = {}       # file -> in-context parents deliberately not followed
+        live_kids: dict = {}     # assembly -> component paths present in it
+        supp_kids: dict = {}     # assembly -> component paths suppressed in it
+        dropped: dict = {}       # assembly -> suppressed components _scan refused
 
         def _walk(path: Path, cfg) -> None:
             """
@@ -441,6 +485,22 @@ def run(
                     if units[path] is None:
                         unitless.add(path.name)
 
+                # ACTIVATE before reading. `WEIGHT` and `MATERIAL` are the
+                # links `"SW-Mass@@<cfg>@<file>"` and `"SW-Material@@..."`, and
+                # SolidWorks only re-evaluates them for the configuration that
+                # is ACTIVE -- reading another one hands back whatever text was
+                # cached the last time it was. Measured on SC-A001.SLDASM,
+                # whose [Default] read `0.00 lb` from cache and `78.64 lb` the
+                # moment it was activated, with the geometry weighing 78.64 lb
+                # in both configurations all along. Without this the compile
+                # freezes a stale mass into a write-once vault and nothing
+                # downstream can tell.
+                try:
+                    props._m(doc, "ShowConfiguration2", use)
+                except Exception as exc:
+                    problems.append(f"{path.name} [{use}]: could not activate "
+                                    f"({exc}); its metadata may be stale")
+
                 n = _real_configs(doc, configs, path.stem)
                 pn, how = _pn(doc, path, use, n)
                 if not pn:
@@ -479,10 +539,35 @@ def run(
 
                 if path.suffix.lower() == ".sldasm":
                     agg: dict = {}
-                    for kp, kc in _components(sw, doc):
+                    kids, dead = _components(
+                        sw, doc, problems, where=f"{path.name} [{use}] "
+                    )
+                    for kp, kc in kids:
                         agg[(kp, kc)] = agg.get((kp, kc), 0) + 1
                     boms[(path, use)] = [(kp, kc, q) for (kp, kc), q in agg.items()]
-                    pending.extend(agg)
+                    if children:
+                        pending.extend(agg)
+                    # Unions across every configuration walked, not per-config.
+                    # Suppression is a property of (assembly, configuration),
+                    # so a part live in one configuration and suppressed in
+                    # another is live -- and `_scan` is per FILE, with no
+                    # configuration to ask about. Keeping both sides lets it
+                    # drop only what is suppressed in every configuration this
+                    # release actually uses.
+                    #
+                    # Held as STEMS, not paths. `_scan` resolves a dependency
+                    # either out of `files` (absolute, as GetPathName gave it)
+                    # or from `path.parent.glob`, which is relative whenever
+                    # the target came from the command line as
+                    # `cad/SC-A013.SLDASM` -- and `Path("cad/SC-0154.SLDPRT")`
+                    # never equals `Path("D:/sc/hardware/cad/SC-0154.SLDPRT")`.
+                    # Comparing on the stem is what the `files` lookup in
+                    # `_scan` already does, so this matches the identity the
+                    # rest of the walk uses.
+                    live_kids.setdefault(path, set()).update(
+                        kp.stem.upper() for kp, _ in kids)
+                    supp_kids.setdefault(path, set()).update(
+                        kp.stem.upper() for kp in dead)
             finally:
                 try:
                     sw.close(doc)
@@ -506,6 +591,29 @@ def run(
                 if match is None:
                     problems.append(f"{path.name}: dependency {stem} not found on disk")
                     continue
+                # A component that is suppressed everywhere it appears is not
+                # in the product. `_components` already refused it; without
+                # this it comes straight back in through the dependency scan,
+                # because GetDocumentDependencies2 reports every referenced
+                # document regardless of suppression.
+                #
+                # The test is GLOBAL, not against this file's own components.
+                # SC-0182 is suppressed in SC-A019 and merely REFERENCED by
+                # SC-A017 and SC-A001, which were designed around it -- so a
+                # per-assembly test passes it straight through on the scan of
+                # a file that never had it as a component at all. Asking
+                # "suppressed somewhere, live nowhere" instead is what makes
+                # the answer independent of which file we happen to be
+                # scanning.
+                #
+                # Safe at this point in the loop: `pending` drains completely
+                # before any `_scan` runs, so every assembly reachable through
+                # components has already been walked and both sets are filled.
+                # A part live in even one of them keeps it.
+                if (any(stem in s for s in supp_kids.values())
+                        and not any(stem in s for s in live_kids.values())):
+                    dropped.setdefault(path.name, set()).add(stem)
+                    continue
                 if match not in files and match.suffix.lower() == ".sldasm":
                     # An ASSEMBLY that nothing in this release uses as a
                     # component is an in-context PARENT: `path` was modelled
@@ -525,7 +633,7 @@ def run(
                     outside.setdefault(path.name, set()).add(match.stem)
                     continue
                 here.add(match)
-                if match not in files:
+                if match not in files and children:
                     # Hand it to _walk rather than recording it here. _walk is
                     # the only thing that reads an assembly's components, and it
                     # already knows how to choose a configuration and admit it.
@@ -555,13 +663,34 @@ def run(
     label = ", ".join(s.name for s in srcs)
     print(f"{label}: {len(files)} files, {len(index)} (file, configuration) pairs")
 
+    # Only the ones that really did not make it. A part suppressed in one
+    # assembly and live in another is refused here and admitted by the
+    # component walk that finds it live -- reporting that as "not in the
+    # release" names a part which is sitting in the index two lines below.
+    # Measured on SC-A013, which suppresses SC-0269 while SC-A028 uses it.
+    indexed = {p.stem.upper() for p in files}
+    gone = {f: {k for k in kids if k not in indexed} for f, kids in dropped.items()}
+    gone = {f: kids for f, kids in gone.items() if kids}
+    if gone:
+        n = len({a for v in gone.values() for a in v})
+        print(f"\nsuppressed, so not in the release -- {n} component(s) "
+              f"across {len(gone)} assembl{'y' if len(gone) == 1 else 'ies'}:")
+        for f, kids in sorted(gone.items())[:10]:
+            print(f"  {f:<26} suppresses {', '.join(sorted(kids))}")
+        if len(gone) > 10:
+            print(f"  ... {len(gone) - 10} more")
+
     if outside:
         n = len({a for v in outside.values() for a in v})
-        print(f"\nnot followed -- {len(outside)} file(s) reference {n} in-context "
-              f"parent assembl{'y' if n == 1 else 'ies'} "
-              f"(provenance, not product structure):")
+        # The file named on each line IS in the release; the assembly it was
+        # designed inside is the thing not walked. Saying "not followed" with
+        # the included file in subject position read as though the part had
+        # been dropped, which is the opposite of what happened.
+        print(f"\nin-context parents not walked -- {n} assembl"
+              f"{'y' if n == 1 else 'ies'} referenced by {len(outside)} file(s) "
+              f"in the release (provenance, not product structure):")
         for f, parents in sorted(outside.items())[:10]:
-            print(f"  {f:<26} designed inside {', '.join(sorted(parents))}")
+            print(f"  {f:<26} was designed inside {', '.join(sorted(parents))}")
         if len(outside) > 10:
             print(f"  ... {len(outside) - 10} more")
     if problems:
@@ -660,11 +789,98 @@ def run(
                 made[rec["pn"]] = entries
                 released.add(f"{rec['pn']}.{role}")
 
+    # Children that were not walked -- `children: false` in the spec -- are
+    # pinned to what the vault already holds for them. The record then says
+    # exactly what a full build would have said, and the only thing missing is
+    # the hour of SolidWorks it would have taken to say it. Keyed by (file,
+    # configuration), which is what a component resolves to and what a vault
+    # record names in `source`/`config`; the newest revision of a part wins,
+    # because that is the one a fresh build would have produced.
+    pins: dict = {}
+    by_file: dict = {}
+    pins_by_file: dict = {}
+    if not children:
+        from . import vault as vaultmod
+
+        def _remember(pn, rev, rec, src, cfg):
+            key = (src, cfg)
+            held = pins.get(key)
+            if held is None or rev >= held[0]:
+                pins[key] = (rev, rec)
+            slot = by_file.setdefault(src, {})
+            if pn not in slot or rev >= slot[pn][0]:
+                slot[pn] = (rev, rec)
+            fkey = (src, pn)
+            held = pins_by_file.get(fkey)
+            if held is None or rev >= held[0]:
+                pins_by_file[fkey] = (rev, rec)
+
+        for (vpn, vrev), r in vaultmod.resolve().items():
+            _remember(vpn, int(vrev), r.record,
+                      str(r.record.get("source") or "").upper(),
+                      str(r.record.get("config") or "").upper())
+        # The staging directory SECOND, so it wins. Compiling four assemblies
+        # into a directory that already holds their closure is the whole point
+        # of writing into an existing one -- those records are this release's
+        # answer for those parts, and preferring a vault revision over them
+        # would pin the new assembly to the old children.
+        for q in store.iter_indexes(outdir):
+            try:
+                rec = store.read_index(q)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or not rec.get("pn"):
+                continue
+            try:
+                rv = int(rec.get("rev"))
+            except (TypeError, ValueError):
+                continue
+            _remember(rec["pn"], rv, rec,
+                      str(rec.get("source") or "").upper(),
+                      str(rec.get("config") or "").upper())
+
+    def _pin(kp: Path, kc) -> Optional[dict]:
+        """
+        The record to pin a child to: its own (file, configuration), or the
+        file's single part number when that configuration has never been
+        frozen.
+
+        The fallback is what makes a configuration nobody has built yet
+        pinnable. `SC-A001.SLDASM [Packaged]` is the same part as
+        `SC-A001.SLDASM [Default]` -- one file, one part number, which is a
+        fact the file states through its BOM part number and `slimpdm bom-pn`
+        is how it gets said. Where the file backs SEVERAL part numbers it says
+        no such thing: `HHCS.SLDPRT` is seven of them, and picking one because
+        it is the newest would put an arbitrary bolt in a BOM. Ambiguous stays
+        refused.
+        """
+        src = kp.name.upper()
+        hit = pins.get((src, str(kc or "").upper()))
+        if hit:
+            return hit[1]
+        backed = by_file.get(src) or {}
+        if len(backed) == 1:
+            return next(iter(backed.values()))[1]
+        return None
+
     clashes: list = []
+    unpinned: list = []
+    pinned_lines = 0
     for (path, cfg), rec in index.items():
         kids = []
         for kp, kc, qty in boms.get((path, cfg), []):
             krec = index.get((kp, kc))
+            if krec is None and not children:
+                krec = _pin(kp, kc)
+                if krec is None:
+                    # Refused, not dropped. A BOM short of a line is a
+                    # well-formed lie about what the assembly contains, and it
+                    # would merge without anything noticing.
+                    unpinned.append(f"{rec['pn']} [{cfg}] needs "
+                                    f"{kp.name} [{kc}], which is not in this "
+                                    "build and not in the vault")
+                    continue
+                pinned_lines += 1
             if not krec:
                 continue
             # Geometric representations stay IN the tree, flagged. They are not
@@ -674,7 +890,7 @@ def run(
             # means SolidWorks resolves them out of cad/ instead: V3's
             # wrong-revision failure, reached by a different road.
             line = {"pn": krec["pn"], "rev": krec["rev"], "qty": qty}
-            if krec["geometric_rep"]:
+            if krec.get("geometric_rep"):
                 line["geometric_rep"] = True
             kids.append(line)
         # Metadata goes in FIRST so a custom property can never displace a
@@ -729,13 +945,35 @@ def run(
         seen_in_bom = {k["pn"] for k in kids}
         needed = []
         for dep in sorted(refs.get(path, []), key=lambda p: p.name):
+            hit = False
             for (dp, dcfg), drec in index.items():
                 if dp == dep and drec["pn"] not in seen_in_bom and drec["pn"] != rec["pn"]:
                     needed.append({"pn": drec["pn"], "rev": drec["rev"]})
+                    hit = True
                     break
+            if hit or children:
+                continue
+            # Not built, so pin it the same way the BOM lines are pinned. A
+            # mirror or derived source reached through neither the BOM nor
+            # `refs` is what `fetch` would materialize as a reference pointing
+            # back at cad/ -- the wrong-revision failure this index exists to
+            # prevent.
+            for (fname, dpn), (_rev, drec) in sorted(pins_by_file.items()):
+                if fname == dep.name.upper() and dpn not in seen_in_bom                         and dpn != rec["pn"]:
+                    needed.append({"pn": dpn, "rev": drec["rev"]})
         if needed:
             doc_json["refs"] = needed
         store.write_index(outdir / f"{rec['pn']}.yaml", doc_json)
+
+    if not children:
+        print(f"\nchildren: false -- built {len(files)} named source(s); "
+              f"{pinned_lines} BOM line(s) pinned to the vault")
+    for why in unpinned:
+        problems.append(f"not in this build and not in the vault: {why}")
+    if unpinned:
+        print(f"\n{len(unpinned)} BOM line(s) could not be pinned:")
+        for why in unpinned[:10]:
+            print(f"  {why}")
 
     if clashes:
         shown = ", ".join(clashes[:8]) + (" ..." if len(clashes) > 8 else "")

@@ -193,6 +193,50 @@ def flatten_by_rev(node: Node, leaves_only: bool = True) -> dict:
     return out
 
 
+def flatten_to_buy(node: Node, bought: Callable) -> dict:
+    """
+    (pn, rev) -> (total qty, total value) for what you would actually ORDER.
+
+    `flatten_by_rev` answers "what is in here", and for buying that is the
+    wrong question by one step: **a subassembly you BUY is a line, not a
+    branch.** Its contents are somebody else's problem -- they are how the
+    vendor makes it, not things you order -- and pricing them as well as it
+    would count the same money twice, while pricing them INSTEAD of it prices a
+    build out of parts nobody is buying.
+
+    `bought(pn, rev)` decides, and it is asked only about nodes that have a BOM;
+    a leaf is a line either way. Where it says yes the node is emitted and the
+    walk stops there. Where it says no the walk carries on, which is the case
+    every purchased part is already in and the case an assembly you make is in.
+
+    The root is never a line, for the same reason `flatten_by_rev` skips it:
+    you are costing what it takes to build one, not buying one ready-made.
+    """
+    out: dict = {}
+
+    def add(n: Node):
+        key = (n.pn, n.rev)
+        q, v = out.get(key, (0.0, None))
+        q += n.qty
+        if n.own is not None:
+            v = (v or 0.0) + n.own
+        out[key] = (q, v)
+
+    def walk(n: Node):
+        if not n.children:
+            add(n)
+            return
+        if bought(n.pn, n.rev):
+            add(n)
+            return                      # a purchase, not a branch
+        for c in n.children:
+            walk(c)
+
+    for c in node.children:
+        walk(c)
+    return out
+
+
 def contributors(node: Node, limit: int = 12) -> list:
     """
     The leaf parts that account for the most, biggest first.

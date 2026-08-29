@@ -96,13 +96,33 @@ class Stamp(NamedTuple):
             # macro, and they are different claims.
             ("CHECKED BY", ""),
             ("CHECKED DATE", ""),
-            # Drawn and released take the same values: the release IS the
-            # drawing event for this tree, and the older drawings have no
-            # separate draftsman to credit. Both name sets are written
-            # because both are in use -- the current sheet format feeds its
-            # DRAWN row from RELEASED BY, older ones read DRAWN BY.
+            # The engineer's sign-off is the same claim as CHECKED and gets the
+            # same treatment. It is cleared rather than ignored because the
+            # value sitting in it is `-` beside `0000-00-00`, and a zeroed date
+            # printed in a signature row reads as a filled field, not an empty
+            # one. Measured on 73 drawings, every one of them holding exactly
+            # that pair.
+            ("ENGINEER", ""),
+            ("ENGINEER CHECKED DATE", ""),
+            # Drafted, drawn and released all take the same values: the release
+            # IS the drawing event for this tree, and the older drawings have
+            # no separate draftsman to credit.
+            #
+            # Three name sets because the drawings carry three. Counted over
+            # all 130 in cad/: DRAFTED on 95, RELEASED on 35, DRAWN on NONE.
+            # The two spellings partition the set exactly -- no drawing has
+            # both -- so leaving DRAFTED out meant the older format printed
+            # whatever date was baked into the file (02SEP2025, 20JAN2026,
+            # 00MON0000) on every release, which is the bug this fixes.
+            #
+            # DRAWN is kept despite matching nothing today: `Set2` creates a
+            # property that is absent, so an unused name costs one write into a
+            # document that is closed without saving, while a missing one costs
+            # a wrong date on paper.
             ("RELEASED BY", self.by),
             ("RELEASED DATE", self.on),
+            ("DRAFTED BY", self.by),
+            ("DRAFTED DATE", self.on),
             ("DRAWN BY", self.by),
             ("DRAWN DATE", self.on),
         )

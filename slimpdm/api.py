@@ -87,8 +87,13 @@ def compile(
     limit: Optional[int] = None,
     dry_run: bool = False,
     build_site: bool = True,
+    children: Optional[bool] = None,
 ) -> int:
-    """CAD -> a staging directory: index, BOM, and STEP/PDF/DXF/PNG."""
+    """
+    CAD -> a staging directory: index, BOM, and STEP/PDF/DXF/PNG.
+
+    `children` overrides the spec's `children:` key; None leaves it alone.
+    """
     from . import derive as derivemod, export, titleblock
 
     # Normalized here, at the one point both front ends pass through, so a bad
@@ -105,6 +110,8 @@ def compile(
     sources, outdir, s = resolve_targets(targets, out)
     if s is not None:
         print(f"{s.path.name}: {s.name} <- {len(sources)} sources")
+    if children is None:
+        children = s.children if s is not None else True
 
     roles = set(only.split(",")) if only else None
     recover_dirs = recovery_dirs(recover, recover_released)
@@ -130,6 +137,7 @@ def compile(
         only=roles,
         stamp=marks,
         build_site=build_site,
+        children=children,
     )
 
 
@@ -175,6 +183,20 @@ def kicad(project: str, out: str = "", name: str = "") -> int:
     from . import kicad as kicadmod
 
     return kicadmod.run(project, out, name)
+
+
+def bom_pn(files, set_to: str = "", only=None, apply: bool = False,
+           cad_dir=None) -> int:
+    from . import bompn
+
+    return bompn.run(list(files), set_to=set_to, only=only, apply=apply,
+                     cad_dir=cad_dir)
+
+
+def kit(definition: str, out: str = "", name: str = "") -> int:
+    from . import kit as kitmod
+
+    return kitmod.run(definition, out, name)
 
 
 def vault_lookup():
@@ -225,6 +247,60 @@ def vault_parts() -> dict:
     return out
 
 
+def part_descriptions() -> dict:
+    """
+    {pn: description} for the whole vault, newest revision won.
+
+    A part number is a handle, not a name. `SC-0298` and `SC-0928` are one
+    keystroke apart and a page listing thirty of them asks you to know all
+    thirty by heart -- so every table that lists parts carries the description
+    beside the number, and this is where all of them get it.
+
+    Separate from `vault_parts` rather than a third element in its tuple:
+    callers unpack that one as `(rev, is_asm)`, and a description is wanted by
+    pages that do not care which revision is current. `resolve` is cached, so
+    asking for both costs one scan.
+
+    A part with no DESCRIPTION property gets "" rather than being left out --
+    the caller wants a cell either way, and the empty one is the honest answer.
+    """
+    from . import vault as vaultmod
+
+    best: dict = {}
+    out: dict = {}
+    for (pn, rev), r in vaultmod.resolve().items():
+        n = _int(rev) or 0
+        if pn not in out or n >= best[pn]:
+            best[pn] = n
+            out[pn] = str(r.record.get("description") or "")
+    return out
+
+
+def part_configs() -> dict:
+    """
+    {pn: SolidWorks configuration} for the whole vault, newest revision won.
+
+    Pricing needs it for one reason: a part cut to length usually says so in
+    its number (`SC-0298-18FT`), but a few say it only in the configuration --
+    `SC-0245` with `config: SC-0245-12FT`, which is twelve feet of wire rope
+    however little its part number admits. `partnum.length_of` is where that
+    is read; this is where the configurations come from.
+
+    Cheap, and cached underneath: `resolve` has already been walked by
+    anything that got far enough to ask about a price.
+    """
+    best: dict = {}
+    out: dict = {}
+    from . import vault as vaultmod
+
+    for (pn, rev), r in vaultmod.resolve().items():
+        n = _int(rev) or 0
+        if pn not in out or n >= best[pn]:
+            best[pn] = n
+            out[pn] = str(r.record.get("config") or "")
+    return out
+
+
 def weigh(pn: str, rev=None):
     """A rolled-up weight tree for one part number, out of the vault."""
     from . import rollup as rollupmod
@@ -238,11 +314,16 @@ def weigh(pn: str, rev=None):
 
 def price(pn: str, rev=None, qty: float = 1.0, as_of=None):
     """
-    (node, costing, offers, problems) for a build of `qty`.
+    (node, costing, offers, lots, problems) for a build of `qty`.
 
-    `costing` is a `quotes.Costing`: the lines, the total, and the three
-    kinds of gap that make it a lower bound. `as_of` prices against the quotes
-    that were live on a given day rather than today's.
+    `costing` is a `quotes.Costing`: the lines, the total, the sets bought
+    whole, and the three kinds of gap that make it a lower bound. `as_of`
+    prices against the quotes that were live on a given day rather than
+    today's.
+
+    `lots` is every set on file, not just the ones this build buys -- those are
+    `costing.lots`. A front end wants both: what was bought, and what was
+    available and passed over.
     """
     from datetime import date as _date
 
@@ -263,9 +344,10 @@ def price(pn: str, rev=None, qty: float = 1.0, as_of=None):
             as_of = None
 
     node = weigh(pn, rev)
-    offers, problems = quotesmod.load()
-    costing = quotesmod.cost(node, qty, offers, as_of=as_of)
-    return node, costing, offers, problems
+    offers, lots, problems = quotesmod.load()
+    costing = quotesmod.cost(node, qty, offers, as_of=as_of,
+                             configs=part_configs(), lots=lots)
+    return node, costing, offers, lots, problems
 
 
 def patches() -> list:
@@ -280,6 +362,14 @@ def site(directory: str, out: Optional[str] = None, thumb: int = 400,
     from . import site as sitemod
 
     return sitemod.run(directory, out=out, thumb=thumb, open_browser=open_browser)
+
+
+def publish(directory: str, out: str = "", link_base: str = "",
+            copy: str = "", thumb: int = 400) -> int:
+    from . import publish as publishmod
+
+    return publishmod.run(directory, out=out, link_base=link_base,
+                          copy=copy, thumb=thumb)
 
 
 # -- opening the working copy ----------------------------------------------
@@ -420,7 +510,8 @@ def builds() -> list:
 # hundred and seventy files that are not build specs. The same set is what
 # separates the working copy of a document from the staged and frozen ones --
 # every walk over "the project's own files" skips exactly these.
-OUTPUT_DIRS = {"build", "vault", "tmp", "quotes", "vendors", "__pycache__", ".git"}
+OUTPUT_DIRS = {"build", "vault", "tmp", "quotes", "kits", "vendors",
+               "__pycache__", ".git"}
 NOT_SPEC_NAMES = {"export.yaml", "patch.yaml", "manifest.yaml",
                   "derive-manifest.yaml", "slimpdm.config.yaml",
                   "slimpdm.config.yml", "slimpdm.yaml"}

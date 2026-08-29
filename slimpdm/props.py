@@ -424,3 +424,258 @@ def run(
     else:
         print(f"\nnothing written. review the above, then re-run with --apply")
     return 1 if failed else 0
+
+
+# ---------------------------------------------------------------------------
+# `slimpdm prune` -- the inverse of the migration above.
+# ---------------------------------------------------------------------------
+
+# Measured on build/FULL: 34 of 184 records carried a `rev_doclevel`, every one
+# of them a configuration at REV 6 against a document still saying REV 5. The
+# drawings were right; the document-level leftovers were not. `props --apply`
+# stamps the configuration and leaves the document alone (see `run` above), so
+# every REV bump since the migration has widened that gap. Deleting the
+# document level removes the second answer rather than trying to keep two of
+# them in sync.
+#
+# The configuration level then gets cut back to the properties that are
+# actually ours. The rest is vendor download residue -- McMaster ships
+# `desc1`/`desc2`/`desc3`, `copyright`,
+# `cad_model_disclaimer_and_terms_of_use`, `radio_button32` and friends inside
+# every model you pull from it -- plus dead titleblock fields (`drawnby`,
+# `date`, `01_rev_desc`) from before the drawings resolved against the model.
+KEEP = {
+    "TYPE",
+    "WEIGHT",
+    "MATERIAL",
+    "REV",
+    "DESCRIPTION",
+    "FINISH",
+    # Not core metadata, but not derivable either: LENGTH is how a wire or a
+    # cut tube is ordered (`1.5 FT`, `40 IN`) and OD/WD are the conductor and
+    # insulation diameters on the wire configurations. 19 and 13 parts
+    # respectively in build/FULL, with nowhere else to read them from.
+    "LENGTH",
+    "OD",
+    "WD",
+}
+
+
+def _build_files(build_dir: Path) -> set:
+    """
+    The part-file names a compiled build actually used.
+
+    `cad/` holds 687 files -- vendor downloads, zips, one-off imports -- while
+    a build reaches ~184. Pruning the whole directory rewrites hundreds of
+    files no build has ever opened; pointing at `build/FULL` keeps the blast
+    radius to the parts the complaint is about.
+    """
+    ex = build_dir / "EXPORT.yaml"
+    if not ex.is_file():
+        return set()
+    names, in_files = set(), False
+    for line in ex.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("files:"):
+            in_files = True
+            continue
+        if in_files:
+            if line.startswith("- "):
+                names.add(line[2:].strip().upper())
+                continue
+            if line and not line[0].isspace():
+                break
+    return names
+
+
+def prune(
+    cad_dir: str | None = None,
+    apply: bool = False,
+    limit: int | None = None,
+    only: set | None = None,
+    from_build: str | None = None,
+    keep_doc: bool = False,
+    rescue: bool = False,
+) -> int:
+    """
+    Delete every document-level custom property, and every config-level
+    property outside KEEP.
+
+    Never writes a property value -- REV in particular is read and reported but
+    never set, so the configuration revisions this exists to disambiguate come
+    through untouched.
+    """
+    root = paths.repo_root()
+    cad = Path(cad_dir) if cad_dir else root / "cad"
+    if not cad.is_absolute():
+        cad = root / cad
+    if not cad.is_dir():
+        print(f"no such directory: {cad}")
+        return 2
+
+    wanted = None
+    if from_build:
+        bd = Path(from_build)
+        if not bd.is_absolute():
+            bd = root / bd
+        wanted = _build_files(bd)
+        if not wanted:
+            print(f"no EXPORT.yaml file list in {bd}")
+            return 2
+
+    files = sorted(p for p in cad.iterdir() if p.suffix.lower() in GEOM)
+    if wanted is not None:
+        files = [p for p in files if p.name.upper() in wanted]
+    if only:
+        files = [p for p in files if p.stem.upper() in {o.upper() for o in only}]
+    if limit:
+        files = files[:limit]
+
+    scope = cad.name + "/" + (f", limited to {Path(from_build).name}" if from_build else "")
+    print(f"{'APPLYING to' if apply else 'DRY RUN over'} {len(files)} files in {scope}")
+    print(f"keeping config properties: {', '.join(sorted(KEEP))}")
+    if keep_doc:
+        print("document-level properties: LEFT IN PLACE (--keep-doc-props)")
+    else:
+        print("document-level properties: ALL DELETED")
+    if not apply:
+        print("no files will be modified -- pass --apply to write\n")
+    else:
+        print()
+
+    doc_del, cfg_del, kept, failed, changed = {}, {}, {}, [], 0
+    revs = []      # (file, cfg, config REV, doc REV) where they disagree
+    # A KEEP-list property that exists ONLY at document level. Deleting the
+    # document level would take the value with it and nothing at config level
+    # replaces it -- measured on SC-0002 and SC-0013, both of which hold a
+    # doc-level LENGTH their configurations never received. `props --apply`
+    # copies doc down to config, but it skips placeholders and links, and it
+    # skips multi-config files entirely, so these survive.
+    orphans = []   # (file, cfg, name, value)
+
+    with solidworks.SolidWorks(visible=True) as sw:
+        for i, f in enumerate(files, 1):
+            try:
+                doc = sw.open(f, read_only=not apply)
+            except Exception as exc:
+                # Keep the message, not just the type: sw.open() puts the
+                # SolidWorks error code in it, and a modal dialog left open in
+                # SolidWorks fails every OpenDoc6 in the run while looking
+                # identical to a bad file without it.
+                failed.append((f.name, f"open: {exc}"))
+                continue
+            if doc is None:
+                failed.append((f.name, "open returned nothing"))
+                continue
+            try:
+                docmgr = doc.Extension.CustomPropertyManager("")
+                docnames = _names(docmgr)
+                doc_rev = _get(docmgr, "REV").strip()
+                # Keyed by upper-case name so `Description` at document level
+                # is recognised as the same property as `DESCRIPTION` at
+                # config level. SolidWorks resolves property names
+                # case-insensitively; only the display case is preserved.
+                doc_keep = {}
+                for n in docnames:
+                    if n.strip().upper() not in KEEP:
+                        continue
+                    v = get_resolved(docmgr, n)
+                    if v and not _skip_copy(v):
+                        doc_keep[n.strip().upper()] = (n, v)
+
+                touched = False
+                configs = [c for c in sw.config_names(doc) if "flat-pattern" not in c.lower()]
+                for cfg in configs:
+                    cmgr = doc.Extension.CustomPropertyManager(cfg)
+                    cfg_rev = _get(cmgr, "REV").strip()
+                    if doc_rev and cfg_rev and doc_rev != cfg_rev:
+                        revs.append((f.name, cfg, cfg_rev, doc_rev))
+                    # Snapshot the names before deleting: GetNames hands back
+                    # the live list, and deleting while walking it skips
+                    # entries.
+                    have = set()
+                    for n in list(_names(cmgr)):
+                        if n.strip().upper() in KEEP:
+                            kept[n] = kept.get(n, 0) + 1
+                            if get_resolved(cmgr, n):
+                                have.add(n.strip().upper())
+                            continue
+                        cfg_del[n] = cfg_del.get(n, 0) + 1
+                        if apply and _delete(cmgr, n):
+                            touched = True
+
+                    # Anything the document knows and this configuration does
+                    # not is about to be deleted with no replacement.
+                    for up, (n, v) in doc_keep.items():
+                        if up in have or keep_doc:
+                            continue
+                        orphans.append((f.name, cfg, n, v))
+                        if apply and rescue and _set(cmgr, n.strip().upper(), v):
+                            touched = True
+
+                if not keep_doc:
+                    for n in list(docnames):
+                        doc_del[n] = doc_del.get(n, 0) + 1
+                        if apply and _delete(docmgr, n):
+                            touched = True
+
+                if apply and touched:
+                    if _save(doc):
+                        changed += 1
+                    else:
+                        failed.append((f.name, "save failed"))
+            finally:
+                try:
+                    sw.close(doc)
+                except Exception:
+                    pass
+            if i % 25 == 0:
+                print(f"  ...{i}/{len(files)}")
+
+    verb = "deleted" if apply else "would delete"
+
+    if orphans:
+        what = "COPIED DOWN to config, then the document level dropped" if rescue else (
+            "LOST -- nothing at config level replaces them (--rescue copies them down)"
+        )
+        print(f"\nkeep-list properties held ONLY at document level ({len(orphans)}) -- {what}:")
+        for name, cfg, n, v in orphans[:40]:
+            print(f"  {name} [{cfg}] {n} = {v!r}")
+        if len(orphans) > 40:
+            print(f"  ... {len(orphans) - 40} more")
+
+    if revs:
+        print(f"\nREV disagreements resolved by dropping the document level ({len(revs)}):")
+        for name, cfg, c, d in revs[:40]:
+            print(f"  {name} [{cfg}] config REV {c}  <-  document REV {d}")
+        if len(revs) > 40:
+            print(f"  ... {len(revs) - 40} more")
+
+    print(f"\ndocument-level properties {verb} (name: file count):")
+    for n, c in sorted(doc_del.items(), key=lambda x: -x[1]):
+        print(f"  {n:<40} {c}")
+    if not doc_del:
+        print("  (none)")
+
+    print(f"\nconfig-level properties {verb} (name: config count):")
+    for n, c in sorted(cfg_del.items(), key=lambda x: -x[1]):
+        print(f"  {n:<40} {c}")
+    if not cfg_del:
+        print("  (none)")
+
+    print("\nconfig-level properties kept (name: config count):")
+    for n, c in sorted(kept.items(), key=lambda x: -x[1]):
+        print(f"  {n:<40} {c}")
+    missing = KEEP - {n.strip().upper() for n in kept}
+    if missing:
+        print(f"  never seen anywhere: {', '.join(sorted(missing))}")
+
+    if failed:
+        print(f"\nfailed ({len(failed)}):")
+        for name, why in failed[:25]:
+            print(f"  {name}: {why}")
+
+    if apply:
+        print(f"\nsaved: {changed}")
+    else:
+        print("\nnothing written. review the above, then re-run with --apply")
+    return 1 if failed else 0
