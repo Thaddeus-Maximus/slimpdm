@@ -198,6 +198,10 @@ def main(argv=None) -> int:
                          "keep pdf here or the drawing iframes will not render)")
     pb.add_argument("--thumb", type=int, default=400,
                     help="thumbnail size in px (default 400)")
+    pb.add_argument("--start", default="",
+                    help="write START-HERE.html pointing at this part, e.g. "
+                         "SC-FULLKIT -- a front door for a directory somebody "
+                         "opens rather than browses to")
 
     kc = sub.add_parser(
         "kicad", help="zip a KiCAD project into a staging directory as a part"
@@ -249,6 +253,23 @@ def main(argv=None) -> int:
     wt.add_argument("pn", help="part number, e.g. SC-A013")
     wt.add_argument("--rev", type=int, default=None, help="default: the latest in the vault")
     wt.add_argument("-n", "--top", type=int, default=15, help="how many contributors to list")
+
+    tm = sub.add_parser(
+        "time",
+        help="how long an assembly takes to build, from ops/",
+        description=(
+            "Rolls shop time up a nested BOM. An assembly's own time ADDS to "
+            "its children's -- the parts were made, and then they were "
+            "assembled -- which is why this cannot be read off the weight "
+            "roll-up. Setup is counted once per part number however many you "
+            "build; run time scales with the pieces."
+        ),
+    )
+    tm.add_argument("pn", help="part number, e.g. SC-A013")
+    tm.add_argument("--rev", type=int, default=None, help="default: the latest in the vault")
+    tm.add_argument("--qty", type=float, default=1.0, help="how many to build (default 1)")
+    tm.add_argument("-n", "--top", type=int, default=15,
+                    help="how many contributors to list")
 
     ct = sub.add_parser(
         "cost", help="what an assembly costs to buy, from quotes/"
@@ -457,7 +478,8 @@ def main(argv=None) -> int:
         from . import api
 
         return api.publish(args.dir, out=args.out, link_base=args.link_base,
-                           copy=args.copy, thumb=args.thumb)
+                           copy=args.copy, thumb=args.thumb,
+                           start=args.start)
 
     if args.cmd == "kicad":
         from . import api
@@ -636,6 +658,56 @@ def main(argv=None) -> int:
 
         return api.site(args.dir, out=args.out, thumb=args.thumb,
                         open_browser=args.open_browser)
+
+    if args.cmd == "time":
+        from . import api, ops as opsmod, rollup as rollupmod
+
+        try:
+            node, index, problems, folded = api.time_for(args.pn, args.rev, args.qty)
+        except api.Refused as exc:
+            print(exc)
+            return 2
+        for prob in problems:
+            print(f"  ops: {prob}")
+        run = rollupmod.total(node, combine="additive") or 0.0
+        setup, setup_rows = opsmod.setup_minutes(index, folded)
+        total = run + setup
+        rec = api.vault_lookup()(args.pn, args.rev)
+        print(f"\n{args.pn}.V{rec.get('rev')} x{args.qty:g}"
+              + (f"  {rec.get('description')}" if rec.get("description") else ""))
+        if not total:
+            print("\nnothing here has a time on file. `ops/` is where they go;"
+                  " slimpdm/ops.py says how.")
+            return 0
+        print(f"\ntotal          {opsmod.hhmm(total):>10}"
+              f"   (setup {opsmod.hhmm(setup)} once, run {opsmod.hhmm(run)})")
+        if args.qty > 1:
+            print(f"  per unit       {opsmod.hhmm(total/args.qty):>10}")
+
+        rows = [(pn, q, v) for pn, (q, v) in folded.items() if v]
+        rows.sort(key=lambda r: r[2], reverse=True)
+        if rows:
+            print("\nwhere the run time goes:")
+            for pn, q, v in rows[:args.top]:
+                print(f"    {pn:<16} x{q:<7g} {opsmod.hhmm(v):>9}")
+        if setup_rows:
+            print("\nsetup, once each however many you build:")
+            for pn, m in setup_rows[:args.top]:
+                print(f"    {pn:<16} {opsmod.hhmm(m):>9}")
+        ops = opsmod.by_op(index, folded)
+        if ops:
+            print("\nby operation:  " + "  ".join(
+                f"{op} {100*m/total:.0f}%" for op, m in ops[:6]))
+        # Missing is not zero -- the same rule `rollup` follows with `unknown`
+        # and `quotes` with its gaps. A total that quietly treated untimed
+        # parts as free would look complete and be a lower bound.
+        untimed = [pn for pn, (q, v) in folded.items() if v is None]
+        print(f"\n{len(folded) - len(untimed)} of {len(folded)} part number(s) timed")
+        if untimed:
+            shown = ", ".join(sorted(untimed)[:8])
+            print(f"  UNTIMED, so this is a lower bound: {shown}"
+                  + (f" +{len(untimed) - 8} more" if len(untimed) > 8 else ""))
+        return 0
 
     if args.cmd == "server":
         from . import server

@@ -46,13 +46,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import html
+
 from . import artifacts, paths, site as sitemod
+
+
+def _esc(v) -> str:
+    return html.escape(str(v), quote=True)
 
 ALL_ROLES = artifacts.LIGHT + artifacts.HEAVY
 
 
 def run(directory: str, out: str = "", link_base: str = "",
-        copy: str = "", thumb: int = 400) -> int:
+        copy: str = "", thumb: int = 400, start: str = "") -> int:
     root = paths.repo_root()
     d = Path(directory)
     if not d.is_absolute():
@@ -113,6 +119,25 @@ def run(directory: str, out: str = "", link_base: str = "",
         sitemod._ARTIFACTS[0] = was
     if rc:
         return rc
+
+    # A front door, for a directory somebody is going to open rather than
+    # browse to. `index.html` is the parts index and stays that way; this is a
+    # second entry that lands on one page in one view, which is what you want
+    # when you are handing the whole thing to somebody and there is exactly one
+    # thing you want them to look at first.
+    if start:
+        target = start if ".html" in start else f"{start}.html?m=c&v=map&q=100"
+        (outdir / "START-HERE.html").write_text(
+            "<!doctype html><meta charset=utf-8>"
+            f'<meta http-equiv="refresh" content="0;url={target}">'
+            f'<title>Start here</title>'
+            # A visible link too: a meta refresh is ignored by some readers and
+            # by anything that opens the file without rendering it, and a blank
+            # page is a worse answer than a link somebody has to click.
+            f'<p style="font:16px/1.5 system-ui;padding:2rem">'
+            f'<a href="{target}">{_esc(target.split(".html")[0])}</a></p>',
+            encoding="utf-8", newline="\n")
+        print(f"  START-HERE.html -> {target}")
 
     # Harmless here -- the vault's pages are flat -- and necessary if a RELEASE
     # build is ever published, because those go in `_site/` and a Jekyll-based

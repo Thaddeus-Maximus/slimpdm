@@ -72,6 +72,19 @@ kept applying across the bump is the expensive kind of wrong: it prices a build
 against a drawing nobody is making. A part with no `rev:` is refused and prices
 nothing until it says.
 
+**`terms` is what the vendor wants paid, and when** -- `Net 30`, `2/10 net 30`,
+`50% deposit, balance on shipment`, `prepaid`, `COD`. It belongs to the QUOTE
+and not to a line: a vendor offers terms on a document, not on the third bolt
+down. It is free text, kept in the vendor's own words, and it changes no
+arithmetic here -- `cost` answers "what does this build cost", not "when does
+the money leave", and a discount for paying early is a decision rather than a
+price. Recording it means the answer is on file when somebody asks, and it is
+the sort of thing you only find out you needed after the quote has expired.
+
+(If a total ever wants to net a `2/10` discount or a schedule ever wants to
+know when payment falls due, `leadtime_days` is the pattern to copy: parse the
+words, keep the words.)
+
 `kind` says what it would cost to get the number again -- `standard` is a list
 price anyone can look up, `custom` is work made to our drawing, `manual` is a
 number somebody gave you over the phone. It changes no arithmetic, and it is
@@ -329,6 +342,7 @@ class Quote(NamedTuple):
     currency: str
     source: str                     # the file it came from
     leadtime: str = ""              # the document's own lead time, in its words
+    terms: str = ""                 # payment terms, in the vendor's words
     pos: int = 1                    # which quote in that file, 1-based
     of: int = 1                     # how many quotes that file holds
 
@@ -378,6 +392,8 @@ class Quote(NamedTuple):
             bits.append(f"through {self.valid_through.isoformat()}")
         if self.reference:
             bits.append(self.reference)
+        if self.terms:
+            bits.append(self.terms)
         return " · ".join(bits)
 
 
@@ -1290,6 +1306,7 @@ def _quote_of(doc: dict, name: str, pos: int, of: int) -> Quote:
         currency=str(doc.get("currency") or "USD"),
         source=name,
         leadtime=_norm_lead(doc, seat),
+        terms=str(doc.get("terms") or "").strip(),
         pos=pos,
         of=of,
     )

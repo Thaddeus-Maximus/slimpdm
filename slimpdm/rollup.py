@@ -10,6 +10,14 @@ cost differ in exactly one respect and it is worth naming:
     of that figure. Nothing computes an assembly's cost, so there the children
     are the only source and the sum IS the answer.
 
+**Time is a third case, and it ADDS.** An assembly's own time is real work on
+top of its children's: the 22 minutes to bolt SC-A013 together is not a
+decomposition of what its parts took and not a substitute for it -- the parts
+were made, and *then* they were assembled. So for time the answer is `own +
+rolled`, which is what `combine="additive"` selects. Getting this wrong is not
+a rounding difference: on a deep tree it silently reports the top-level
+assembly time as the whole build.
+
 That difference is why `rollup` reports both `own` (what the record itself
 claims) and `rolled` (what the children add up to) instead of picking one. When
 they disagree on a weight the gap is the finding -- a part with no weight
@@ -69,12 +77,28 @@ def _lookup_default(pn, rev):
     return None
 
 
+# How a parent's own figure combines with its children's.
+#
+#   "measured"  -- the parent's own wins where it has one, and the children are
+#                  how it got there. Weight (SolidWorks weighed the assembly)
+#                  and cost (a subassembly bought whole has one price and no
+#                  separately purchased contents) are both this.
+#   "additive"  -- the parent's own is work done ON TOP of the children's.
+#                  Time, and nothing else so far.
+#
+# There is no third mode for cost, because cost really does behave like weight
+# here; naming a mode that is identical to another would be a distinction the
+# code does not make.
+COMBINE = ("measured", "additive")
+
+
 def rollup(
     pn: str,
     rev,
     lookup: Callable,
     value: Callable = weight_lb,
     qty: float = 1.0,
+    combine: str = "measured",
     _seen: Optional[frozenset] = None,
 ) -> Node:
     """
@@ -110,12 +134,17 @@ def rollup(
             except (TypeError, ValueError):
                 cq = 1.0
             child = rollup(line.get("pn"), line.get("rev"), lookup, value,
-                           qty=cq * qty, _seen=seen | {key})
+                           qty=cq * qty, combine=combine, _seen=seen | {key})
             kids.append(child)
             # A subassembly's own figure wins over its children's sum when it
             # has one -- SolidWorks measured it, and the children are how it
             # got there. Only when it has none do we fall back to the sum.
-            best = child.own if child.own is not None else child.rolled
+            # Under "additive" it is not a choice at all: both are real and the
+            # child contributes the pair. See COMBINE.
+            if combine == "additive":
+                best = None if (child.own is None and child.rolled is None) else                     (child.own or 0.0) + (child.rolled or 0.0)
+            else:
+                best = child.own if child.own is not None else child.rolled
             if best is not None:
                 kid_total += best
                 kid_known = True
@@ -266,13 +295,22 @@ def direct(node: Node) -> list:
     return rows
 
 
-def total(node: Node) -> Optional[float]:
+def total(node: Node, combine: str = "measured") -> Optional[float]:
     """
-    The figure to show for this node: its own if it has one, else its children's.
+    The figure to show for this node.
 
-    Preferring `own` is the measured-versus-accumulated rule -- see the module
-    docstring. `discrepancy` is how you find out when preferring it was wrong.
+    `measured`: its own if it has one, else its children's. Preferring `own` is
+    the measured-versus-accumulated rule -- see the module docstring, and
+    `discrepancy` for how you find out when preferring it was wrong.
+
+    `additive`: both, because for time they are different work. Pass the same
+    `combine` the walk used; a total computed the other way disagrees with the
+    tree it came from.
     """
+    if combine == "additive":
+        if node.own is None and node.rolled is None:
+            return None
+        return (node.own or 0.0) + (node.rolled or 0.0)
     return node.own if node.own is not None else node.rolled
 
 

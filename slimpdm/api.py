@@ -350,6 +350,30 @@ def price(pn: str, rev=None, qty: float = 1.0, as_of=None):
     return node, costing, offers, lots, problems
 
 
+def time_for(pn: str, rev=None, qty: float = 1.0):
+    """
+    `(node, index, problems, folded)` for a shop-time breakdown.
+
+    `folded` is `ops.fold` -- every node including the root, own time
+    only. See there for why it is not `rollup.flatten`.
+
+    The node is walked ADDITIVELY -- an assembly's own time is work on top of
+    its children's, not a decomposition of it. See rollup.COMBINE.
+    """
+    from . import rollup as rollupmod, ops as opsmod
+
+    lookup = vault_lookup()
+    rec = lookup(pn, rev)
+    if rec is None:
+        raise Refused(f"{pn}: not in the vault"
+                      + (f" at V{rev}" if rev is not None else ""))
+    index, problems = opsmod.load()
+    node = rollupmod.rollup(pn, rev if rev is not None else rec.get("rev"),
+                            lookup, value=opsmod.each_minutes(index),
+                            qty=qty, combine="additive")
+    return node, index, problems, opsmod.fold(node)
+
+
 def patches() -> list:
     """Patch names, newest last -- what the front ends offer to fetch."""
     from . import vault as vaultmod
@@ -365,11 +389,11 @@ def site(directory: str, out: Optional[str] = None, thumb: int = 400,
 
 
 def publish(directory: str, out: str = "", link_base: str = "",
-            copy: str = "", thumb: int = 400) -> int:
+            copy: str = "", thumb: int = 400, start: str = "") -> int:
     from . import publish as publishmod
 
     return publishmod.run(directory, out=out, link_base=link_base,
-                          copy=copy, thumb=thumb)
+                          copy=copy, thumb=thumb, start=start)
 
 
 # -- opening the working copy ----------------------------------------------
