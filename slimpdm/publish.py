@@ -58,7 +58,8 @@ ALL_ROLES = artifacts.LIGHT + artifacts.HEAVY
 
 
 def run(directory: str, out: str = "", link_base: str = "",
-        copy: str = "", thumb: int = 400, start: str = "") -> int:
+        copy: str = "", thumb: int = 400, start: str = "",
+        rethumb: bool = False) -> int:
     root = paths.repo_root()
     d = Path(directory)
     if not d.is_absolute():
@@ -114,7 +115,11 @@ def run(directory: str, out: str = "", link_base: str = "",
     was = sitemod._ARTIFACTS[0]
     try:
         sitemod._ARTIFACTS[0] = split
-        rc = sitemod.run(str(d), out=str(outdir), thumb=thumb)
+        # A published directory is the one that leaves the building, so it
+        # is always a full run off the disk: `site.run` drops every in-memory
+        # cache before it starts. `rethumb` additionally re-encodes the
+        # thumbnails, which the mtime check would otherwise reuse.
+        rc = sitemod.run(str(d), out=str(outdir), thumb=thumb, rethumb=rethumb)
     finally:
         sitemod._ARTIFACTS[0] = was
     if rc:

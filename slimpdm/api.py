@@ -382,18 +382,21 @@ def patches() -> list:
 
 
 def site(directory: str, out: Optional[str] = None, thumb: int = 400,
-         open_browser: bool = False) -> int:
+         open_browser: bool = False, rethumb: bool = False) -> int:
     from . import site as sitemod
 
-    return sitemod.run(directory, out=out, thumb=thumb, open_browser=open_browser)
+    return sitemod.run(directory, out=out, thumb=thumb,
+                       open_browser=open_browser, rethumb=rethumb)
 
 
 def publish(directory: str, out: str = "", link_base: str = "",
-            copy: str = "", thumb: int = 400, start: str = "") -> int:
+            copy: str = "", thumb: int = 400, start: str = "",
+            rethumb: bool = False) -> int:
     from . import publish as publishmod
 
     return publishmod.run(directory, out=out, link_base=link_base,
-                          copy=copy, thumb=thumb, start=start)
+                          copy=copy, thumb=thumb, start=start,
+                          rethumb=rethumb)
 
 
 # -- opening the working copy ----------------------------------------------

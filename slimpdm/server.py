@@ -35,6 +35,7 @@ import json
 import mimetypes
 import re
 import threading
+import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -346,20 +347,98 @@ def nav(crumbs, jobs_here: bool = False) -> str:
     return f'<div id="pdmnav"><div class="crumbs">{left}</div><div>{right}</div></div>'
 
 
+# **Every file whose content is baked into a generated page, in one list.**
+#
+# This used to be five hand-written loops inside `_stale`, and the sixth input
+# -- `ops/`, once shop time started appearing on the pages -- was simply never
+# added to it. Editing a bench time then did nothing you could see, which is
+# precisely the failure the old docstring warned about two lines above the
+# place it was happening.
+#
+# So the list is data, and everything that needs to know what a page was built
+# from reads THIS: the staleness check, and the live renderer's cache key. A
+# new input is one entry here rather than an edit to each of them, and there is
+# one answer to "what makes a page out of date" rather than one per caller.
+#
+# Records only -- not artifacts. A STEP is regenerated on every compile with
+# different bytes (DECISIONS.md 14.6), so watching those would rebuild the
+# pages every time regardless of whether anything changed.
+def _renderers(_src):
+    """The code that writes the pages. A change here invalidates every one."""
+    return [Path(__file__).with_name(n) for n in ("site.py", "breakdown.py")]
+
+
+def _config_files(_src):
+    """The project's colors and labels are baked into each generated file."""
+    from . import config as configmod
+
+    return list(configmod.present())
+
+
+def _quote_files(_src):
+    from . import quotes as quotesmod
+
+    return list(quotesmod.quote_files())
+
+
+def _ops_files(_src):
+    from . import ops as opsmod
+
+    return list(opsmod.ops_files())
+
+
+def _record_files(src):
+    return list(src.rglob("*.yaml"))
+
+
+PAGE_INPUTS = (
+    ("the renderers", _renderers),
+    ("the project config", _config_files),
+    ("vendor quotes", _quote_files),
+    ("shop operations", _ops_files),
+    ("the records", _record_files),
+)
+
+
+def page_inputs(src: Path):
+    """Every file a generated page is built from. See `PAGE_INPUTS`."""
+    for _label, source in PAGE_INPUTS:
+        try:
+            for f in source(src):
+                yield f
+        except Exception:
+            # A source that cannot be listed is not a reason to serve nothing.
+            continue
+
+
+def inputs_key(src: Path) -> tuple:
+    """
+    A value that changes whenever any page input does.
+
+    `(how many, newest mtime)` rather than a hash of the bytes: it is one stat
+    per file, it catches an edit, an addition and a deletion, and the cost is
+    paid on a request that was already going to walk these files to answer the
+    same question a different way.
+    """
+    n, newest = 0, 0.0
+    for f in page_inputs(src):
+        try:
+            m = f.stat().st_mtime
+        except OSError:
+            continue
+        n += 1
+        if m > newest:
+            newest = m
+    return (n, newest)
+
+
 def _stale(src: Path, out: Path) -> bool:
     """
-    Do the pages need regenerating?
+    Do the pages on disk need regenerating?
 
-    True when `index.html` is missing, or older than anything baked into it:
-    the records, the quotes, the project's colors, or the renderers themselves
-    (`site.py` and `breakdown.py`). That last one matters more than it sounds --
-    without it, every page written before a change to the renderer keeps being
-    served, and the fix looks like it did not work. The same goes for every other input here: whatever is not on
-    this list is a thing you can edit and watch the browser ignore.
-
-    Records only -- not artifacts. A STEP is regenerated on every compile with
-    different bytes (DECISIONS.md 14.6), so comparing against those would mean
-    rebuilding the pages every time regardless of whether anything changed.
+    True when `index.html` is missing, or older than any of `PAGE_INPUTS`.
+    Whatever is not in that list is a thing you can edit and watch the browser
+    ignore -- which is why the list is one place and not five.
     """
     index = out / "index.html"
     if not index.exists():
@@ -368,46 +447,97 @@ def _stale(src: Path, out: Path) -> bool:
         page = index.stat().st_mtime
     except OSError:
         return True
-    # `breakdown.py` beside `site.py`: its CSS and its script are baked into
-    # every assembly page too, so a change to the views that did not invalidate
-    # them would be a change you watch the browser ignore -- which is the one
-    # thing this list exists to prevent.
-    for renderer in ("site.py", "breakdown.py"):
-        if Path(__file__).with_name(renderer).stat().st_mtime > page:
-            return True
-    # The project's colors are baked INTO each generated file, so editing the
-    # config has to invalidate them too. Without this the server's own pages
-    # pick up a new accent immediately and every browsed vault page keeps the
-    # old one -- which reads as "the setting does not work".
-    from . import config as configmod
-
-    for cfg in configmod.present():
-        try:
-            if cfg.stat().st_mtime > page:
-                return True
-        except OSError:
-            continue
-    # Quotes are baked in as well -- the Quotes table on every part page, and
-    # the buy/from/lead/quotes columns in the index -- so editing a price has
-    # to invalidate the pages for exactly the reason editing the config does.
-    # This is the one that actually bit: `quotes/` is read fresh everywhere
-    # else, so a part page went on showing an offer that had been moved to
-    # another part number and only the generated view disagreed with the files.
-    from . import quotes as quotesmod
-
-    for f in quotesmod.quote_files():
+    for f in page_inputs(src):
         try:
             if f.stat().st_mtime > page:
                 return True
         except OSError:
             continue
-    for p in src.rglob("*.yaml"):
-        try:
-            if p.stat().st_mtime > page:
-                return True
-        except OSError:
-            continue
     return False
+
+
+# -- the live vault view -------------------------------------------------
+#
+# **A browsed page is RENDERED, not served.** Regenerating the whole site to
+# answer one request meant a 1.8 s rebuild of 212 pages to look at one of them,
+# and it only happened when `_stale` noticed -- so the alternative to the delay
+# was a stale page. Neither is necessary: the expensive half is reading the
+# vault (0.80 s of that 1.8 s) and it is the half that can be kept, while
+# rendering one part off the result is 16 ms.
+#
+# So the history and the thumbnails are cached against `inputs_key`, and every
+# HTML surface of the vault is drawn fresh on demand. Editing a bench time and
+# reloading shows the new number, with no rebuild and nothing to press.
+#
+# The cache holds only what was READ FROM DISK, never a rendered page, which is
+# what makes it safe to keep: the moment any input moves the key changes and it
+# is thrown away wholesale. `site` and `publish` drop it outright -- see
+# `site._DROP_CACHES` -- so nothing in memory can reach a file somebody mails.
+class _Live:
+    key = None
+    src = None
+    out = None
+    hist: dict = {}
+    thumbs: dict = {}
+    order: list = []
+
+
+def _drop_live_cache():
+    _Live.key = _Live.src = _Live.out = None
+    _Live.hist, _Live.thumbs, _Live.order = {}, {}, []
+
+
+# Registered once, at import: `site.run` calls every dropper before it writes
+# anything, so a written site can never contain something this was holding.
+def _register_dropper():
+    from . import site as sitemod
+
+    if _drop_live_cache not in sitemod._DROP_CACHES:
+        sitemod._DROP_CACHES.append(_drop_live_cache)
+
+
+def _live(src: Path, out: Path):
+    """The vault history and thumbnails, re-read only when an input moved."""
+    from . import site as sitemod
+
+    _register_dropper()
+    key = (str(src), str(out)) + inputs_key(src)
+    if _Live.key != key:
+        hist, thumbs, order = sitemod.prepare_vault(src, out, quiet=True)
+        _Live.hist, _Live.thumbs, _Live.order = hist, thumbs, order
+        _Live.src, _Live.out, _Live.key = src, out, key
+    return _Live
+
+
+def _live_page(src: Path, out: Path, tail: str):
+    """
+    One vault page, rendered now, or None if this is not one we draw.
+
+    None rather than an error for anything else -- a thumbnail, a stylesheet,
+    an artifact -- which falls through to being served off disk, where it
+    belongs.
+    """
+    from . import site as sitemod
+
+    name = tail or "index.html"
+    if not name.endswith(".html") or "/" in name.strip("/"):
+        return None
+    L = _live(src, out)
+    if not L.hist:
+        return None
+    page = out / name
+    stem = name[:-len(".html")]
+    if name == "index.html":
+        return sitemod.render_vault_index(L.hist, src, page, L.thumbs)
+    if name == "patches.html":
+        return sitemod.render_patches(src, page)
+    if stem in L.hist:
+        i = L.order.index(stem)
+        return sitemod.render_vault_part(
+            stem, L.hist[stem], src, page, L.thumbs, L.hist,
+            prev=L.order[i - 1] if i else None,
+            next_=L.order[i + 1] if i + 1 < len(L.order) else None)
+    return None
 
 
 def _with_nav(data: bytes, name: str, target: Path, out: Path) -> bytes:
@@ -1046,10 +1176,16 @@ ones are bought and anything they do not cover is bought part by part below.
     rungs = breakdownmod.ladder(
         node, offers, lots, api.part_configs(),
         set(breakdownmod.LADDER) | {qty}, as_of=c.as_of)
+    # Read fresh on every request, exactly like the quotes above: an operation
+    # is not a revision and is not in the vault, so a time somebody edited a
+    # minute ago is the one this page should be showing.
+    from . import ops as opsmod
+
+    times, _tprobs = opsmod.load()
     tree_html = breakdownmod.render(
         node, rungs, lambda p, r=None: _describe(p, descs)[0], "", cur,
-        "Where the weight and the money are", default_qty=qty,
-        reload=f"/cost/{urllib.parse.quote(pn)}?qty=%s")
+        "Where the weight, the money and the hours are", default_qty=qty,
+        reload=f"/cost/{urllib.parse.quote(pn)}?qty=%s", times=times)
 
     # The breakdown carries the quantity ladder and a box to type one into, and
     # both land back here with a real costing -- so the page's own box would be
@@ -2573,12 +2709,33 @@ class Handler(BaseHTTPRequestHandler):
         if src is None or out is None:
             return self._404("no such build")
         index = out / "index.html"
-        # Regenerate when the data has moved on, rather than making someone
-        # notice a stale page and press a button. A merge changes what the
-        # vault holds; `--derive-only` adds artifacts to a build; editing
-        # site.py invalidates every page ever written.
+        # **The vault is drawn on demand; a staging build is still written.**
+        # For the vault there is nothing to be stale -- the page is rendered
+        # from the files as they are when you ask -- so an edit to a quote or a
+        # bench time shows up on the next reload with no rebuild at all. A
+        # staging directory has no live renderer, and falls back to the old
+        # rule: regenerate when the data has moved on, rather than making
+        # somebody notice a stale page and press a button.
         with _LOCK:
-            if _stale(src, out):
+            if kind == "vault":
+                try:
+                    html = _live_page(src, out, tail)
+                except Exception as exc:
+                    # A renderer that throws must not take the browser down
+                    # with it: fall through to whatever is on disk and say so
+                    # in the log, which is where a traceback is useful.
+                    traceback.print_exc()
+                    html = None
+                if html is not None:
+                    data = _with_nav(html.encode("utf-8"), name,
+                                     (out / (tail or "index.html")), out)
+                    return self._send(data, 200, "text/html; charset=utf-8")
+                # Not a page we draw (a thumbnail, an artifact). It still has
+                # to EXIST, and the first request after a fresh clone is what
+                # writes the ones nobody has generated yet.
+                if not index.exists():
+                    api.site(str(src))
+            elif _stale(src, out):
                 api.site(str(src))
         target = (out / tail) if tail else index
         if not _inside(out, target):

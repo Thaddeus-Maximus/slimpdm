@@ -124,7 +124,7 @@ def _int(v):
 
 # -- thumbnails ------------------------------------------------------------
 
-def thumbnails(sources: dict, outdir: Path, size: int) -> dict:
+def thumbnails(sources: dict, outdir: Path, size: int, force: bool = False) -> dict:
     """
     key -> relative path of a small JPEG, given key -> full-size PNG path.
 
@@ -132,6 +132,10 @@ def thumbnails(sources: dict, outdir: Path, size: int) -> dict:
     every run would dominate this command for no reason. Returns an empty
     mapping if Pillow is missing rather than failing -- a page without pictures
     is still a useful page.
+
+    `force` re-encodes regardless. The skip is keyed on the SOURCE's mtime, so
+    it cannot serve a thumbnail of an image that has changed -- this is for the
+    case where the encoder itself, or the size, is what moved.
     """
     out: dict = {}
     if not sources:
@@ -148,7 +152,7 @@ def thumbnails(sources: dict, outdir: Path, size: int) -> dict:
         if src is None or not src.exists():
             continue
         dest = tdir / f"{key}.jpg"
-        if not dest.exists() or dest.stat().st_mtime < src.stat().st_mtime:
+        if force or not dest.exists() or dest.stat().st_mtime < src.stat().st_mtime:
             try:
                 with Image.open(src) as im:
                     im = im.convert("RGB")   # the PNGs may carry alpha
@@ -178,6 +182,20 @@ def _rel(target: Path, page: Path) -> str:
 # page links and thumbnails never go through it: those are inside the output
 # directory already and are relative by construction.
 _ARTIFACTS = [artifacts.Local()]
+
+# Callbacks that throw away anything held in memory about a site. The server
+# puts its live-page cache here; nothing else has one. A written site calls
+# them before it starts, so `site` and `publish` cannot pick up a stale
+# anything -- the file you hand to a vendor is built from the disk, every time.
+_DROP_CACHES: list = []
+
+
+def _drop_live() -> None:
+    for fn in list(_DROP_CACHES):
+        try:
+            fn()
+        except Exception:
+            continue
 
 
 def _art(blob: Path, page: Path, role: str):
@@ -1083,6 +1101,11 @@ _OFFERS = [{}]
 # -- see `quotes.load`.
 _LOTS = [[]]
 
+# The operations, beside the offers and loaded the same way and for the same
+# reason. They are not in the vault -- an operation is not a revision, see
+# `ops` -- so like a price they are read at the moment the page is written.
+_TIMES = [None]
+
 # Beside the offers, and for the same reason: {pn: SolidWorks configuration},
 # loaded once per run. A handful of parts record their cut length only there --
 # `SC-0245` with `config: SC-0245-12FT` -- and pricing them needs it. See
@@ -1330,17 +1353,22 @@ def _plain_desc(lookup):
     return describe
 
 
-def render_rollup(pn, rev, lookup, offers, lots=None) -> str:
+def render_rollup(pn, rev, lookup, offers, lots=None, times=None) -> str:
     """
-    Weight and cost for one revision, rolled up through its pinned BOM.
+    Weight, cost and shop time for one revision, rolled up through its BOM.
 
     Static: it is arithmetic over records already on disk, so it belongs in the
     generated page rather than behind a server.
 
-    **Weight and money are one section, not two.** They are the same tree with a
-    different number on each line, so the breakdown block below carries both and
-    a switch decides which the map, the tree and the two tables are about -- see
-    `breakdown`. The detailed cost table stays underneath it in HTML, because
+    **Weight, money and hours are one section, not three.** They are the same
+    tree with a different number on each line, so the breakdown block below
+    carries all of them and a switch decides which the map, the tree and the two
+    tables are about -- see `breakdown`. Time is the one that ADDS rather than
+    decomposes, which the breakdown draws as a tile of its own for each
+    assembly's bench work; the arithmetic is the same tree either way, and
+    building a second set of views for it is how the two end up disagreeing
+    about what is in the assembly. The detailed cost table stays underneath it
+    in HTML, because
     "who do I buy this from, and when does it turn up" is a different question
     from "where is the money", and it is the one you print.
 
@@ -1498,7 +1526,8 @@ more, <b>to buy</b> says what the purchase order costs.</p>"""
     return f"""<h2>Roll-up</h2>
 {gap}{unweighed}
 {breakdown.render(node, rungs, _plain_desc(lookup), "%s.html", cur,
-                  "Where the weight and the money are")}
+                  "Where the weight, the money and the hours are",
+                  times=times)}
 {cost_html}"""
 
 
@@ -1568,7 +1597,7 @@ def render_vault_part(pn, revs, vault, page, thumbs, hist=None, prev=None, next_
     rollup_html = ""
     try:
         rollup_html = render_rollup(pn, revs[0]["_rev"], _vault_lookup(hist or {}),
-                                    _OFFERS[0], _LOTS[0])
+                                    _OFFERS[0], _LOTS[0], _TIMES[0])
     except Exception as exc:
         print(f"  {pn}: roll-up skipped -- {exc}")
 
@@ -1842,8 +1871,65 @@ def render_vault_index(hist, vault, page, thumbs) -> str:
 
 # -- entry point -----------------------------------------------------------
 
+def load_inputs(quiet: bool = False) -> None:
+    """
+    Read everything baked into a page that is not the records themselves.
+
+    Once per run, not once per page, and reported once -- 212 pages each
+    re-reading `quotes/` and each printing the same parse error is not a
+    report, it is noise.
+
+    **Lifted out of `run` so the server can call it too.** The live view and
+    the written files have to be the same pages built from the same inputs; two
+    copies of this setup is how one of them quietly starts reading something
+    the other does not. See `server._live`.
+    """
+    from . import config as configmod, quotes as quotesmod
+    from . import api as _api, ops as opsmod
+
+    def say(msg):
+        if not quiet:
+            print(msg)
+
+    for prob in configmod.load(force=True).get("_problems") or []:
+        say(f"  config: {prob}")
+    _OFFERS[0], _LOTS[0], vproblems = quotesmod.load()
+    _CONFIGS[0] = _api.part_configs()
+    _TIMES[0], tproblems = opsmod.load()
+    for prob in vproblems:
+        say(f"  quotes: {prob}")
+    for prob in tproblems:
+        say(f"  ops: {prob}")
+    if _OFFERS[0]:
+        say(f"  vendor prices for {len(_OFFERS[0])} part number(s)")
+    if _LOTS[0]:
+        say(f"  {len(_LOTS[0])} set(s) priced as a set")
+    if _TIMES[0]:
+        say(f"  shop times for {len({p for p, _r in _TIMES[0]})} part number(s)")
+
+
+def prepare_vault(d: Path, outdir: Path, thumb: int = 400,
+                  quiet: bool = False, rethumb: bool = False) -> tuple:
+    """
+    `(hist, thumbs, order)` for a vault, with every page input loaded.
+
+    The expensive half of writing a site and the whole of what a single page
+    needs. `run` calls it to write all of them and the server calls it to
+    render one, which is what keeps the two the same pages.
+    """
+    load_inputs(quiet)
+    hist = load_vault(d)
+    if not hist:
+        return {}, {}, []
+    srcs = {r["_stem"]: d / r["_patch"] / f'{r["_stem"]}.png'
+            for v in hist.values() for r in v}
+    outdir.mkdir(parents=True, exist_ok=True)
+    thumbs = thumbnails(srcs, outdir, thumb, force=rethumb)
+    return hist, thumbs, sorted(hist)
+
+
 def run(directory: str, out: str | None = None, thumb: int = 400,
-        open_browser: bool = False) -> int:
+        open_browser: bool = False, rethumb: bool = False) -> int:
     root = paths.repo_root()
     d = Path(directory)
     if not d.is_absolute():
@@ -1868,32 +1954,17 @@ def run(directory: str, out: str | None = None, thumb: int = 400,
             outdir = root / outdir
     outdir.mkdir(parents=True, exist_ok=True)
 
-    # Once per run, not once per page, and printed once. See _OFFERS.
-    from . import config as configmod, quotes as quotesmod
-
-    for prob in configmod.load(force=True).get("_problems") or []:
-        print(f"  config: {prob}")
-
-    _OFFERS[0], _LOTS[0], vproblems = quotesmod.load()
-    from . import api as _api
-
-    _CONFIGS[0] = _api.part_configs()
-    for prob in vproblems:
-        print(f"  quotes: {prob}")
-    if _OFFERS[0]:
-        print(f"  vendor prices for {len(_OFFERS[0])} part number(s)")
-    if _LOTS[0]:
-        print(f"  {len(_LOTS[0])} set(s) priced as a set")
-
     if vault_mode:
-        hist = load_vault(d)
+        # **A written site is always a FULL run.** Every page is rendered and
+        # rewritten from the inputs as they are right now, and the server's
+        # in-memory cache is dropped first so nothing it is holding can reach a
+        # file somebody is about to publish or mail. See `_drop_live`.
+        _drop_live()
+        hist, thumbs, order = prepare_vault(d, outdir, thumb, rethumb=rethumb)
         if not hist:
             print(f"no revisions in {d}")
             return 2
         print(f"{d.name}: {len(hist)} part numbers, {sum(len(v) for v in hist.values())} revisions")
-        srcs = {r["_stem"]: d / r["_patch"] / f'{r["_stem"]}.png'
-                for v in hist.values() for r in v}
-        thumbs = thumbnails(srcs, outdir, thumb)
         print(f"  {len(thumbs)} thumbnails")
         index = outdir / "index.html"
         index.write_text(render_vault_index(hist, d, index, thumbs),
@@ -1901,7 +1972,6 @@ def run(directory: str, out: str | None = None, thumb: int = 400,
         pp = outdir / "patches.html"
         pp.write_text(render_patches(d, pp), encoding="utf-8", newline="\n")
         print(f"  {len(vaultmod.patch_dirs(d))} patches")
-        order = sorted(hist)
         for i, pn in enumerate(order):
             p = outdir / f"{pn}.html"
             p.write_text(
@@ -1913,6 +1983,10 @@ def run(directory: str, out: str | None = None, thumb: int = 400,
                 encoding="utf-8", newline="\n")
         print(f"  {len(hist)} detail pages")
     else:
+        # The vault branch loads these inside `prepare_vault`, which is what
+        # the server calls too; a staging directory has no such second caller
+        # and loads them here.
+        load_inputs()
         recs, export = load_release(d)
         if not recs:
             print(f"nothing staged in {d}")

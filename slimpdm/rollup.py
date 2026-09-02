@@ -279,17 +279,22 @@ def contributors(node: Node, limit: int = 12) -> list:
     return rows[:limit]
 
 
-def direct(node: Node) -> list:
+def direct(node: Node, combine: str = "measured") -> list:
     """
     The node's own BOM lines with what each contributes, biggest first.
 
     A different question from `contributors`: this is "which subassembly is the
     heavy one", where that is "which part is". Both are wanted and neither
     substitutes for the other.
+
+    `combine` must be the one the walk used, for the reason `total` gives: on
+    an additive tree a line's figure is its own work PLUS its children's, and
+    totalling it the measured way reports a subassembly's bench time as though
+    the parts inside it took none.
     """
     rows = []
     for c in node.children:
-        v = total(c)
+        v = total(c, combine)
         rows.append((c.pn, c.rev, c.qty, v, bool(c.children), c.missing))
     rows.sort(key=lambda r: (r[3] is None, -(r[3] or 0.0)))
     return rows

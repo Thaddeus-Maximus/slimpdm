@@ -171,6 +171,8 @@ def main(argv=None) -> int:
                     help="where to write (vault mode defaults to build/vault-site; "
                          "the vault itself is never written into)")
     st.add_argument("--thumb", type=int, default=400, help="thumbnail size in px (default 400)")
+    st.add_argument("--rethumb", action="store_true",
+                    help="re-encode every thumbnail. Both commands already rebuild every page from the files on disk; the thumbnail skip is keyed on the source image mtime, so this is only for when the encoder or --thumb changed")
     st.add_argument("--open", dest="open_browser", action="store_true",
                     help="open the page when it is written")
 
@@ -198,6 +200,8 @@ def main(argv=None) -> int:
                          "keep pdf here or the drawing iframes will not render)")
     pb.add_argument("--thumb", type=int, default=400,
                     help="thumbnail size in px (default 400)")
+    pb.add_argument("--rethumb", action="store_true",
+                    help="re-encode every thumbnail. Both commands already rebuild every page from the files on disk; the thumbnail skip is keyed on the source image mtime, so this is only for when the encoder or --thumb changed")
     pb.add_argument("--start", default="",
                     help="write START-HERE.html pointing at this part, e.g. "
                          "SC-FULLKIT -- a front door for a directory somebody "
@@ -479,7 +483,7 @@ def main(argv=None) -> int:
 
         return api.publish(args.dir, out=args.out, link_base=args.link_base,
                            copy=args.copy, thumb=args.thumb,
-                           start=args.start)
+                           start=args.start, rethumb=args.rethumb)
 
     if args.cmd == "kicad":
         from . import api
@@ -657,7 +661,7 @@ def main(argv=None) -> int:
         from . import api
 
         return api.site(args.dir, out=args.out, thumb=args.thumb,
-                        open_browser=args.open_browser)
+                        open_browser=args.open_browser, rethumb=args.rethumb)
 
     if args.cmd == "time":
         from . import api, ops as opsmod, rollup as rollupmod
@@ -684,10 +688,36 @@ def main(argv=None) -> int:
         if args.qty > 1:
             print(f"  per unit       {opsmod.hhmm(total/args.qty):>10}")
 
+        # The same question the breakdown's `its BOM lines` view answers, and
+        # for the same reason it is not `contributors`: this is "which
+        # subassembly is the long one", where that is "which part is".
+        #
+        # **The assembly's OWN work is a line here.** Time is additive -- see
+        # rollup.COMBINE -- so an assembly's minutes are work on top of its
+        # children's rather than a share of them, and a table of BOM lines
+        # with no line for the bench work is missing the one that usually
+        # dominates. The web breakdown draws that figure as a tile of its own.
+        lines = rollupmod.direct(node, combine="additive")
+        if lines:
+            print("\nits own BOM lines, longest first:")
+            mine = opsmod.for_part(index, args.pn, rec.get("rev"))
+            own_label = "(its own bench work)"
+            if mine is not None and mine.each():
+                print(f"    {own_label:<16} "
+                      f"{opsmod.hhmm(mine.each() * args.qty):>9}"
+                      "   <- work on top of its parts")
+            for cpn, _crev, q, v, is_asm, miss in lines:
+                mark = " (assembly)" if is_asm else (" (MISSING)" if miss else "")
+                # `q` already counts the whole build: the walk was
+                # rolled at --qty, so multiplying again would report a
+                # build of ten as a build of a hundred.
+                print(f"    {cpn:<16} x{q:<7g} "
+                      f"{opsmod.hhmm(v) if v else '--':>9}{mark}")
+
         rows = [(pn, q, v) for pn, (q, v) in folded.items() if v]
         rows.sort(key=lambda r: r[2], reverse=True)
         if rows:
-            print("\nwhere the run time goes:")
+            print("\nevery part below it, longest first:")
             for pn, q, v in rows[:args.top]:
                 print(f"    {pn:<16} x{q:<7g} {opsmod.hhmm(v):>9}")
         if setup_rows:

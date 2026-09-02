@@ -19,7 +19,7 @@ To that end **an attribute this version does not know is carried, not
 refused.** It lands in `Op.extra` and survives a read. Writing `tools: [press
 brake]` today records the fact and changes no arithmetic; when something
 consumes it, the data is already there. What IS validated strictly is the
-attributes that are known, because a typo in `minutes` is a wrong number rather
+attributes that are known, because a typo in `time` is a wrong number rather
 than an ignored one.
 
 ```yaml
@@ -32,12 +32,12 @@ than an ignored one.
     SC-A013:
       rev: 5
       ops:
-        - {op: assemble, minutes: 22}
-        - {op: test, minutes: 5, role: electrical}
+        - {op: assemble, time: 22 min}
+        - {op: test, time: 5 min, role: electrical}
     SC-0155:
       rev: 5
       ops:
-        - {op: bend, setup: 12, minutes: 0.75, tools: [press brake]}
+        - {op: bend, setup: 12 min, time: 45 s, tools: [press brake]}
 ```
 
 **Every file in `ops/` is a LIST of STUDIES.** A study is one occasion of
@@ -56,7 +56,7 @@ you can build; a revision of one is. A time for V5 says nothing about a V6 that
 added a weld, and a study that quietly kept applying across the bump is the
 expensive kind of wrong.
 
-**`setup` is once per BATCH, `minutes` is once per PIECE.** That split is what a
+**`setup` is once per BATCH, `time` is once per PIECE.** That split is what a
 shop-time basis is for. Twelve brackets is one press-brake setup and twelve
 bends, and a model that knows only minutes-per-part is wrong in whichever
 direction you are asking about. It is also why time has a real quantity ladder
@@ -68,8 +68,18 @@ would mean a new revision of a bracket every time the shop got better at making
 it. These are ordinary editable files, read at the moment you ask -- the same
 argument `quotes` makes about prices.
 
-Durations parse as `22`, `1.5 min`, `90 s`, `2 h`, `1h30m`. Minutes are
-canonical; `hhmm` prints them back.
+**A duration CARRIES ITS UNIT, which is why the attribute is `time` and not
+`minutes`.** `time: 90 s` is ninety seconds; under a key called `minutes` that
+same fact had to be written as `minutes: 90 s`, which reads like a typo, or
+rounded to `1.5`, which throws away the granularity somebody actually measured
+at. Naming the attribute after one of its units also invites `seconds: 90`,
+which is not an attribute, lands in `Op.extra`, and leaves the operation
+looking like it takes no time at all. `time` is the quantity; `s`, `min` and
+`h` are how you say it.
+
+Durations parse as `22`, `1.5 min`, `90 s`, `2 h`, `1h30m`. A BARE NUMBER IS
+MINUTES, for the bench times already written that way. Minutes are canonical
+internally; `hhmm` prints them back.
 """
 
 from __future__ import annotations
@@ -96,9 +106,13 @@ _UNITS = {"h": 60.0, "hr": 60.0, "hrs": 60.0, "hour": 60.0, "hours": 60.0,
 _PART = re.compile(r"([\d.]+)\s*([a-z]*)", re.I)
 
 
-def minutes(raw, where: str = "") -> float:
+def duration(raw, where: str = "") -> float:
     """
-    A duration in minutes. `22`, `1.5 min`, `90 s`, `2 h`, `1h30m`.
+    A duration, in minutes. `22`, `1.5 min`, `90 s`, `2 h`, `1h30m`.
+
+    Returns minutes because minutes are canonical internally; the ATTRIBUTE
+    that holds one of these is `time`, so that the unit lives in the value
+    where it belongs. See the module docstring.
 
     A bare number is MINUTES, because that is what somebody writing down a bench
     time means by `22`. Refuses rather than guesses on anything else: a unit
@@ -145,7 +159,7 @@ def hhmm(mins: Optional[float]) -> str:
 # The attributes this version reads. Everything else on an operation is kept in
 # `Op.extra` -- see the module docstring: an unknown attribute is a fact nobody
 # consumes yet, not a mistake.
-KNOWN = {"op", "setup", "minutes", "role", "notes"}
+KNOWN = {"op", "setup", "time", "role", "notes"}
 
 
 class Op(NamedTuple):
@@ -208,6 +222,22 @@ def ops_dir(directory: Optional[Path] = None) -> Path:
     return Path(directory) if directory else paths.repo_root() / "ops"
 
 
+def ops_files(directory: Optional[Path] = None) -> list:
+    """
+    Every operations file in `ops/`, in a stable order.
+
+    Beside `quotes.quote_files` and for the same reason: something outside this
+    module has to know which files a page was built from, or editing one is a
+    change you watch the browser ignore. See `server.PAGE_INPUTS`.
+    """
+    d = ops_dir(directory)
+    if not d.is_dir():
+        return []
+    return [f for f in sorted(d.iterdir())
+            if f.is_file() and f.suffix.lower() in SUFFIXES
+            and not f.name.startswith(".")]
+
+
 def _norm_date(raw, where: str) -> Optional[date]:
     if raw in (None, ""):
         return None
@@ -259,15 +289,64 @@ def _norm_ops(spec: dict, where: str) -> list:
         name = str(item.get("op") or "").strip()
         if not name:
             raise ValueError(f"{seat}: needs an `op` -- what was done")
-        setup = minutes(item.get("setup"), seat + " setup")
-        each = minutes(item.get("minutes"), seat + " minutes")
+        for dead in ("minutes", "seconds", "hours", "mins", "secs"):
+            if dead in item:
+                raise ValueError(
+                    f"{seat}: `{dead}` is not an attribute. The per-piece "
+                    f"duration is `time`, and it carries its own unit -- "
+                    f"`time: {item[dead]} "
+                    f"{'min' if dead.startswith('m') else dead[0]}`. See ops.py.")
+        setup = duration(item.get("setup"), seat + " setup")
+        each = duration(item.get("time"), seat + " time")
         if setup == 0 and each == 0:
-            raise ValueError(f"{seat}: no `minutes` and no `setup`; an "
+            raise ValueError(f"{seat}: no `time` and no `setup`; an "
                              "operation that takes no time is not one")
         out.append(Op(name, setup, each, str(item.get("role") or ""),
                       str(item.get("notes") or ""),
                       {k: v for k, v in item.items() if k not in KNOWN}))
     return out
+
+
+def _loader():
+    """
+    A SafeLoader that REFUSES a repeated key instead of keeping the last.
+
+    YAML's own rule is that the last one wins, silently, and that is the one
+    mistake in this file format that costs you a number rather than an error:
+
+        SC-A033:
+          rev: 1
+          ops:            # <- this one is thrown away without a word
+          ops:
+            - {op: assemble, time: 3 m}
+
+    An editor who meant to add an operation and left the old block above it
+    gets a study with half the work in it and nothing to read that says so.
+    Every other typo here already refuses -- an unknown duration unit, a
+    missing `rev`, an operation with no time -- so this one does too.
+    """
+    import yaml
+
+    class Strict(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node, deep=False):
+        seen = set()
+        for k, _v in node.value:
+            key = loader.construct_object(k, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None,
+                    f"`{key}` is set twice in the same block; YAML keeps the "
+                    "last one and throws the first away silently",
+                    k.start_mark)
+            seen.add(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+    Strict.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, 
+        lambda l, n: mapping(l, n))
+    return Strict
 
 
 def read(text: str, name: str) -> tuple:
@@ -276,7 +355,7 @@ def read(text: str, name: str) -> tuple:
 
     problems = []
     try:
-        doc = yaml.safe_load(text)
+        doc = yaml.load(text, _loader())
     except Exception as exc:
         return [], [f"{name}: will not parse ({exc})"]
     if doc is None:

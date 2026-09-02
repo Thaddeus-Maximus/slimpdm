@@ -138,7 +138,8 @@ def ladder(node, offers: Optional[dict] = None, lots=None,
 
 
 def build(node, costings=(), describe: Optional[Callable] = None,
-          href: str = "", currency: str = "", default_qty=None) -> dict:
+          href: str = "", currency: str = "", default_qty=None,
+          times: Optional[dict] = None) -> dict:
     """
     Everything the four views draw, as one structure.
 
@@ -154,11 +155,48 @@ def build(node, costings=(), describe: Optional[Callable] = None,
     figure here was computed anywhere but `quotes.cost`, and the same 200-node
     tree is not written out six times to say so.
 
+    **Time is baked as `setup` and `each`, not as a rung, and that is not an
+    inconsistency with cost.** A price at a quantity is a LOOKUP -- breaks,
+    minimums, which sets are worth buying -- and reimplementing that lookup in
+    JavaScript would be a second reading of the rules that can disagree with
+    the first, which is why the rungs exist. Time at a quantity is
+    `each + setup/qty`: a formula with nothing behind it, exact at every
+    quantity, including the ones nobody baked. So the browser does that
+    division and the quantity bar answers for time on a page that has no
+    quotes at all.
+
     `describe(pn, rev) -> str` supplies descriptions; `href` is a link template
     like `"%s.html"`, or "" where the pages being written have nowhere to link.
     """
+    from . import ops as opsmod
+
     rows: dict = {}          # (pn, rev) -> index in the overlay arrays
-    gaps = {"weight": 0}
+    gaps = {"weight": 0, "time": 0, "timed": 0}
+
+    # **Setup is once per PART NUMBER, and no place in the tree is where it
+    # sits.** One press-brake setup makes every bracket in the build, however
+    # many branches reach them. A breakdown still has to put those minutes
+    # somewhere, and the only division that invents nothing is the one money
+    # already uses for a quoted row: evenly over the pieces. So count the
+    # pieces before the walk -- a share needs its denominator first -- and each
+    # place carries setup times its fraction of them. They add back up to the
+    # one setup, which is what makes the map's total the same number
+    # `slimpdm time` prints.
+    pieces: dict = {}
+
+    def count(n):
+        k = (n.pn, n.rev)
+        pieces[k] = pieces.get(k, 0.0) + n.qty
+        for c in n.children:
+            count(c)
+    count(node)
+
+    def timing(pn, rev):
+        """`(each, setup)` in minutes for one part, or None if untimed."""
+        if times is None:
+            return None
+        got = opsmod.for_part(times, pn, rev)
+        return None if got is None else (got.each(), got.setup())
     # What the costing decided to BUY. A subassembly in here is one a vendor
     # sells whole -- see `rollup.flatten_to_buy` -- so for money it is a line
     # and not a branch, and the things inside it are not separately bought.
@@ -194,6 +232,27 @@ def build(node, costings=(), describe: Optional[Callable] = None,
             elif own is None:
                 d["nw"] = 1
                 gaps["weight"] += 1
+        # **Only a node's OWN work, never its subtree's.** Time is additive --
+        # an assembly's minutes are work on top of its children's, not a
+        # decomposition of them -- so a branch that carried a subtree total
+        # here would be counted once for itself and again inside every
+        # ancestor. The views draw an assembly's own labour as a tile of its
+        # own beside its children, which is the only way the picture adds up to
+        # the total and the only way the line that usually dominates is
+        # visible at all. See `ops.fold`.
+        t = timing(n.pn, n.rev)
+        if t is None:
+            d["nt"] = 1
+            gaps["time"] += 1
+        else:
+            each_min, setup_min = t
+            if each_min:
+                d["te"] = each_min * n.qty       # per ONE build; scales
+            if setup_min:
+                tot = pieces.get(key) or n.qty or 1.0
+                d["tsu"] = setup_min * (n.qty / tot)   # once per batch
+            if each_min or setup_min:
+                gaps["timed"] += 1
         # A row of the costing, and so a share of its money: every leaf that is
         # bought on its own, plus every subassembly bought whole. Nothing
         # inside one of those has money of its own at all -- it says which
@@ -285,13 +344,27 @@ def build(node, costings=(), describe: Optional[Callable] = None,
         "cur": currency,
         "href": href,
         "wgaps": gaps["weight"],
+        "tgaps": gaps["time"],
+        # Whether this TREE has a time in it, not whether a file was read. An
+        # assembly nobody has timed offers no time button, for the same reason
+        # a part nobody has quoted offers no cost one: a measure that can only
+        # answer "nothing on file" is a button that wastes a click.
+        "timed": 1 if gaps["timed"] else 0,
         "asof": str(costings[0][1].as_of) if costings else "",
     }
+    # The quantities the bar offers. Costed rungs where there are any -- they
+    # are the ones cost can answer for -- and otherwise the plain ladder, so a
+    # page with no quotes in it still has a quantity bar for time to respond
+    # to. Time has an exact answer at every rung either way.
+    rungs = [q for q, _c in costings]
+    if not rungs and gaps["timed"]:
+        rungs = sorted({float(x) for x in LADDER if float(x) > 0})
+    out["rungs"] = rungs
     # The rung to open on. A page written for a build of seven opens on seven;
     # without it the views would be about a quantity the rest of the page is
     # not, which is the kind of disagreement this whole module exists to avoid.
     want = DEFAULT_QTY if default_qty is None else float(default_qty)
-    for q, _c in costings:
+    for q in rungs:
         if abs(q - want) < 1e-9:
             out["q0"] = q
     return out
@@ -299,7 +372,7 @@ def build(node, costings=(), describe: Optional[Callable] = None,
 
 def render(node, costings=(), describe: Optional[Callable] = None,
            href: str = "", currency: str = "", heading: str = "",
-           default_qty=None, reload: str = "") -> str:
+           default_qty=None, reload: str = "", times: Optional[dict] = None) -> str:
     """
     The whole block: the two switches, the four views, and the data beside them.
 
@@ -311,7 +384,7 @@ def render(node, costings=(), describe: Optional[Callable] = None,
     """
     if not node.children:
         return ""
-    data = build(node, costings, describe, href, currency, default_qty)
+    data = build(node, costings, describe, href, currency, default_qty, times)
     # Where a quantity off the ladder can be answered properly: a URL that
     # costs the number you type, server-side, by the same pricer. Without one
     # -- a generated page, opened from a zip -- weight is unaffected by the
@@ -321,36 +394,49 @@ def render(node, costings=(), describe: Optional[Callable] = None,
     if not data["tree"]["kids"]:
         return ""
     priced = bool(data["at"])
+    timed = bool(data["timed"])
     blob = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     # Nothing here says which button is on. That is the script's answer,
     # painted from the state it read out of the URL -- see `paint`. A default
     # baked in here as well would be a second opinion about it, and the two
     # disagree the moment you arrive with `?v=tree` in hand.
     measures = ('<button data-m="w">weight</button>'
-                '<button data-m="c">cost</button>' if priced else "")
+                + ('<button data-m="c">cost</button>' if priced else "")
+                + ('<button data-m="t">time</button>' if timed else "")
+                ) if (priced or timed) else ""
     # The button carries the QUANTITY, not its position in the ladder: it is
     # what the URL says and what the state holds, so there is one spelling of
     # "twenty-five" rather than three that have to be kept in step.
     rungs = ""
-    for rung in data["at"]:
-        rungs += f'<button data-q="{rung["q"]:g}">{rung["q"]:g}</button>'
+    for q in data["rungs"]:
+        rungs += f'<button data-q="{q:g}">{q:g}</button>'
     qty_bar = (f'<div class="bd-qty"><span class="note">build</span>'
                f'<div class="tabs">{rungs}</div>'
                '<input class="bd-q" type="number" min="1" step="1" '
                'placeholder="or type one" '
                'title="any quantity: it changes what one unit costs, through '
-               'breaks and minimums, where a server is answering. Weight is per '
-               'unit either way"></div>' if priced else "")
+               'breaks and minimums, where a server is answering, and what one '
+               'unit takes to build, by spreading each setup over more pieces. '
+               'Weight is per unit either way"></div>'
+               if (priced or timed) else "")
     return f"""<h4>{_esc(heading) or "Breakdown"}</h4>
 <p class="note">One tree, four ways to look at it, and <b>one switch decides
-what they are about</b> &mdash; weight or money. Zooming in the map narrows the
-other three to the same branch. Every build quantity on the bar is a real
-costing, run here by the same code <code>slimpdm cost</code> uses: cost does not
-scale, because that is what a price break and a minimum mean, so nothing here
-multiplies one answer to make another. <b>Every number is per unit built</b>:
-weight ignores the quantity, and money divides this build's amortized cost by
-what it makes &mdash; so the quantity still moves the price, through breaks and
-minimums, which is the only thing that should move it.</p>
+what they are about</b> &mdash; weight, money or hours. Zooming in the map
+narrows the other three to the same branch. Every build quantity on the bar is a
+real costing, run here by the same code <code>slimpdm cost</code> uses: cost does
+not scale, because that is what a price break and a minimum mean, so nothing
+here multiplies one answer to make another. <b>Every number is per unit
+built</b>: weight ignores the quantity, money divides this build's amortized
+cost by what it makes, and time spreads each setup over the pieces it makes
+&mdash; so the quantity moves the price and the hours, and leaves the weight
+alone, which is the only thing that should happen to each.</p>
+<p class="note"><b>Time is the one that adds.</b> SolidWorks weighs an assembly
+whole and its BOM decomposes that figure, and a subassembly bought whole has one
+price and no separately bought contents &mdash; but the minutes to bolt an
+assembly together are work <i>on top of</i> what its parts took. So in the time
+view every assembly carries a hatched tile of its own bench labour beside its
+children, and that tile is usually the big one. Setup is once per batch and is
+shared over the pieces it makes, the same way a quoted row's money is.</p>
 <div class="bd" data-cur="{_esc(currency)}">
   <div class="bd-bar">
     <div class="tabs bd-measure">{measures}</div>
@@ -397,6 +483,12 @@ CSS = """
 .bd-tile { position:absolute; overflow:hidden; border-radius:3px;
   border:1px solid rgba(0,0,0,.28); transition:filter .08s; }
 .bd-tile.zoomable { cursor:pointer; }
+/* An assembly's own bench work is not a part, and a tile that looked like one
+   would be read as a component nobody can find in the BOM. Hatching says
+   "this is the work itself" without spending a hue on it -- the hues are
+   carrying branch identity and have none to spare. */
+.bd-tile.bd-own { background-image:repeating-linear-gradient(45deg,
+  rgba(255,255,255,.20) 0 5px, rgba(0,0,0,0) 5px 10px); }
 .bd-tile b { display:block; font:600 11px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;
   padding:2px 4px 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .bd-tile s { display:block; text-decoration:none; font-size:10px; opacity:.85;
@@ -496,8 +588,9 @@ JS = r"""
     // all to "what is showing" other than reading the DOM back. Now a click
     // only changes S; `paint` puts S on the buttons and `writeURL` puts it in
     // the address bar, so refreshing the page lands you where you were.
+    var RUNGS = D.rungs || [];
     var S = {m:'w', v:'map', z:'',
-             q:(D.q0 !== undefined ? D.q0 : (D.at[0] ? D.at[0].q : 0))};
+             q:(D.q0 !== undefined ? D.q0 : (RUNGS.length ? RUNGS[0] : 0))};
     var VIEWS = ['map','tree','lines','parts'];
 
     // The rung for the quantity in force, or null when it is one somebody
@@ -510,7 +603,18 @@ JS = r"""
     // rung. Money is `at()`'s business and has no opinion between rungs.
     function Q(){ return S.q || 1; }
     function noCost(){ return S.m === 'c' && !at(); }
-    function unit(){ return S.m === 'w' ? ' lb' : (cur ? ' '+cur : ''); }
+    function unit(){ return S.m === 'w' ? ' lb'
+                          : S.m === 't' ? '' : (cur ? ' '+cur : ''); }
+    // Minutes are canonical everywhere underneath; `H:MM` past the hour is how
+    // a shop says a build time out loud, and `ops.hhmm` prints the same figure
+    // the same way on the command line.
+    function hhmm(v){
+      if(!isFinite(v)) return '--';
+      if(v < 60) return fmt(v, v < 10 ? 2 : 1) + ' min';
+      var h = Math.floor(v/60), m = Math.round(v - h*60);
+      if(m === 60){ h++; m = 0; }
+      return h + ':' + (m < 10 ? '0' : '') + m;
+    }
     // **Everything on screen is PER UNIT BUILT.** A build total is the wrong
     // number to look at a design with: it moves when you change the quantity
     // for reasons that are about pack sizes rather than about the machine, and
@@ -525,16 +629,27 @@ JS = r"""
     // and says so. For weight the division exactly undoes the multiplication in
     // `calc`, so the rung has no effect on the weight views at all.
     function per(v){ return v / Q(); }
-    // A quantity is per unit in weight mode for the same reason the weight is.
-    // In cost mode it stays the build's, because that is the number the price
-    // break and the minimum were decided on and the one a purchase order says.
-    function perQty(q){ return S.m === 'w' ? q / Q() : q; }
+    // A quantity is per unit in weight and time mode for the same reason the
+    // figure is. In cost mode it stays the build's, because that is the number
+    // the price break and the minimum were decided on and the one a purchase
+    // order says.
+    function perQty(q){ return S.m === 'c' ? q : q / Q(); }
     // Per-unit prices go small -- a washer at a build of 1000 is fractions of a
     // cent -- and 0.00 is not a price. Widen the decimals rather than round a
     // real number away to nothing.
     function dp(v){ return S.m === 'w' ? 3 : (Math.abs(v) < 1 ? 4 : 2); }
-    function money(v){ var x = per(v); return fmt(x, dp(x)) + unit(); }
-    function label(n){ return n.rev ? n.pn+'.V'+n.rev : n.pn; }
+    function money(v){
+      var x = per(v);
+      if(S.m === 't') return hhmm(x);
+      return fmt(x, dp(x)) + unit();
+    }
+    function label(n){
+      var b = n.rev ? n.pn+'.V'+n.rev : n.pn;
+      // An assembly's own labour is a place in the tree like any other and
+      // needs a name of its own, or the `every part` view folds it into the
+      // part number it belongs to and the two become one unreadable row.
+      return n.own ? b + ' · assembly labour' : b;
+    }
     function key(n){ return label(n) + '@' + (n.path||''); }
 
     // A row's overlay, by the index baked onto the leaf. Everything that
@@ -569,6 +684,20 @@ JS = r"""
       lotCache[k] = made;
       return made;
     }
+    // **An assembly's own bench work is drawn as a child of itself.** A
+    // treemap means a parent's area is the sum of its children's, and time is
+    // the one measure where the parent has work of its own that is NOT a
+    // decomposition of what is below it -- see the module docstring. Without a
+    // tile the assembly labour would be invisible in exactly the picture it
+    // usually dominates; with one the areas still add up. Cached on the node
+    // for the same reason the lots are: `calc` writes values onto these and
+    // every view reads them back.
+    function own(n){
+      if(!n._own) n._own = {pn:n.pn, rev:n.rev, own:true, kids:[],
+                            desc:'bench work to assemble it, given its parts',
+                            qty:n.qty, te:n.te, tsu:n.tsu};
+      return [n._own];
+    }
     function kidsOf(n){
       // **A subassembly a vendor sells whole is a leaf for money and a branch
       // for weight.** It has one price and no separately bought contents, so in
@@ -578,6 +707,7 @@ JS = r"""
       if(S.m === 'c' && n.r !== undefined && n.kids && n.kids.length) return [];
       var k = n.kids || [];
       if(n === D.tree && S.m === 'c') return k.concat(lotRows());
+      if(S.m === 't' && k.length && (n.te || n.tsu)) return k.concat(own(n));
       return k;
     }
 
@@ -585,18 +715,29 @@ JS = r"""
     // not, so money comes out of the rung's own costing -- see the docstring.
     function calc(n, prefix){
       n.path = prefix;
-      var kids = kidsOf(n), v = 0;
+      var kids = kidsOf(n), v = 0, su = 0;
       if(kids.length){
-        for(var i=0;i<kids.length;i++) v += calc(kids[i], prefix+'/'+i);
+        for(var i=0;i<kids.length;i++){
+          v += calc(kids[i], prefix+'/'+i);
+          su += kids[i]._s || 0;
+        }
       } else if(n.lot){
         v = S.m === 'c' ? (n.c||0) : 0;
       } else if(S.m === 'w'){
         v = (n.w||0) * Q();
+      } else if(S.m === 't'){
+        // **Run time scales with the pieces and setup does not.** That split
+        // is the whole reason a shop time has two halves, and it is why the
+        // per-unit figure falls as the build grows without anything being
+        // quoted or looked up: `each + setup/qty`, exact at every quantity.
+        su = n.tsu || 0;
+        v = (n.te||0) * Q() + su;
       } else {
         var a = at();
         v = (a && n.r !== undefined) ? (n.qty * Q() * a.each[n.r]) : 0;
       }
       n._v = v;
+      n._s = su;
       n._q = n.lot ? n.qty : n.qty * Q();
       return v;
     }
@@ -649,9 +790,18 @@ JS = r"""
       var out = [], a = at();
       out.push(['<b>' + money(root._v) + '</b>',
                 S.m === 'w' ? 'each, from the BOM'
+              : S.m === 't' ? 'each, at a build of ' + num(Q())
                             : 'each, amortized over ' + num(Q())]);
       if(S.m === 'w' && root.mw !== undefined)
         out.push(['<b>' + money(root.mw*Q()) + '</b>', 'each, measured itself']);
+      if(S.m === 't'){
+        // The whole build, because a shop schedules the batch and not the
+        // unit -- and the setup inside it, because that is the half of the
+        // figure that does NOT come down when you make more.
+        out.push(['<b>' + hhmm(root._v) + '</b>', 'this build']);
+        if(root._s)
+          out.push(['<b>' + hhmm(root._s) + '</b>', 'of it setup, once']);
+      }
       if(S.m === 'c' && a && root === D.tree){
         // The whole-build figures stay, because per-unit answers "what does one
         // cost" and neither of these does: one is the cheque, the other is what
@@ -688,6 +838,10 @@ JS = r"""
         bits.push(a.gaps + ' line item(s) have no price at this quantity, so '
           + 'the total is a lower bound. A part a set covers is not one of '
           + 'them: its money is on the set.');
+      if(S.m === 't' && D.tgaps)
+        bits.push(D.tgaps + ' line item(s) have no operations on file, so they '
+          + 'have no area here and the total is a lower bound — an '
+          + 'absence, not a tile too small to see');
       if(S.m === 'c' && D.asof) bits.push('quotes live on ' + D.asof);
       gapsEl.innerHTML = bits.map(esc).join(' · ');
     }
@@ -720,7 +874,8 @@ JS = r"""
       var W = canvas.clientWidth, H = canvas.clientHeight;
       if(!root._v){
         canvas.innerHTML = '<p class="note" style="padding:1rem">Nothing here '
-          + 'has ' + (S.m === 'w' ? 'a weight' : 'a price') + ' on file, so '
+          + 'has ' + (S.m === 'w' ? 'a weight'
+                     : S.m === 't' ? 'an operation' : 'a price') + ' on file, so '
           + 'there is nothing to draw. The other views say which.</p>';
         return;
       }
@@ -752,7 +907,8 @@ JS = r"""
             open = kids && r.w > MINW && r.h > MINH && depth < 3;
         n._hue = hue;
         var light = Math.max(24, 62 - depth*9), el = document.createElement('div');
-        el.className = 'bd-tile' + (open ? ' branch' : '') + (kids ? ' zoomable' : '');
+        el.className = 'bd-tile' + (open ? ' branch' : '')
+                     + (kids ? ' zoomable' : '') + (n.own ? ' bd-own' : '');
         el.style.cssText = 'left:'+r.x+'px;top:'+r.y+'px;width:'+Math.max(0,r.w-1)
           + 'px;height:'+Math.max(0,r.h-1)+'px;background:'+hsl(hue, n, light)
           + ';color:' + (light < 52 ? '#fff' : '#111');
@@ -825,6 +981,8 @@ JS = r"""
     // What the `from` column says: the quote it came from, or why there is no
     // money on this line.
     function why(n){
+      if(n.own) return 'this assembly’s own bench work, on top of its parts';
+      if(S.m === 't' && n.nt) return 'no operations on file for it';
       return ov(n, 'from') || ov(n, 'note')
           || (n['in'] ? n['in'] + ' is bought whole' : '');
     }
@@ -873,15 +1031,17 @@ JS = r"""
     }
 
     function head(){ return S.m === 'w' ? 'lb'
+      : S.m === 't' ? 'time each'
       : ('each' + (cur ? ' ('+cur+')' : '')); }
     function cell(n){
-      if(n._v) return fmt(per(n._v), dp(per(n._v)));
+      if(n._v) return S.m === 't' ? hhmm(per(n._v))
+                                  : fmt(per(n._v), dp(per(n._v)));
       return '<span class="none" title="' + esc(why(n)) + '">&mdash;</span>';
     }
     function link(n){
       var sw = n._hue !== undefined
         ? '<span class="swatch" style="background:' + hsl(n._hue, n, 55) + '"></span>' : '';
-      if(!D.href || n.lot) return sw + esc(label(n));
+      if(!D.href || n.lot || n.own) return sw + esc(label(n));
       return sw + '<a href="' + esc(D.href.replace('%s', encodeURIComponent(n.pn)))
            + '">' + esc(label(n)) + '</a>';
     }
@@ -928,9 +1088,16 @@ JS = r"""
       var rows = [
         ['description', n.desc],
         ['quantity', num(perQty(n._q))],
-        [S.m === 'w' ? 'weight' : ('cost' + (cur ? ' ('+cur+')' : '')),
+        [S.m === 'w' ? 'weight' : S.m === 't' ? 'time'
+                                : ('cost' + (cur ? ' ('+cur+')' : '')),
          n._v ? money(n._v) : ''],
         ['share of the whole', (100*n._v/total).toFixed(1) + '%'],
+        // Setup earns its own line wherever there is any: it is the part of
+        // the figure that does not come down when you build more, and a
+        // per-unit number with it silently folded in invites exactly the
+        // wrong conclusion about batching.
+        ['of it setup, once per batch',
+         S.m === 't' && n._s ? hhmm(n._s) + ' over the build' : ''],
         ['measured itself', n.mw === undefined || S.m !== 'w' ? '' :
             fmt(n.mw,3) + ' lb' + (Math.abs(n.mw-n.w) > 0.05
               ? '  (its BOM adds up to ' + fmt(n.w,3) + ')' : '')],
@@ -943,6 +1110,7 @@ JS = r"""
              + esc(rows[i][1]) + '</div>';
       var note = ov(n, 'note') || (n.miss ? 'not in the vault' : '')
                || (n.nw && S.m === 'w' ? 'no weight recorded' : '')
+               || (n.nt && S.m === 't' ? 'no operations on file' : '')
                || (n['in'] ? 'no price of its own: ' + n['in']
                              + ' is bought whole' : '');
       if(note) out += '<div class="n">' + esc(note) + '</div>';
@@ -987,7 +1155,7 @@ JS = r"""
       var p;
       try { p = new URLSearchParams(location.search); } catch(e) { return; }
       var m = p.get('m');
-      if(m === 'w' || (m === 'c' && D.at.length)) S.m = m;
+      if(m === 'w' || (m === 'c' && D.at.length) || (m === 't' && D.timed)) S.m = m;
       var v = p.get('v');
       if(VIEWS.indexOf(v) >= 0) S.v = v;
       var q = parseFloat(p.get('q'));
@@ -1000,7 +1168,7 @@ JS = r"""
       try { p = new URLSearchParams(location.search); } catch(e) { return; }
       p.set('m', S.m);
       p.set('v', S.v);
-      if(D.at.length) p.set('q', S.q); else p.delete('q');
+      if(RUNGS.length) p.set('q', S.q); else p.delete('q');
       if(S.z) p.set('z', S.z); else p.delete('z');
       var qs = p.toString();
       try {
@@ -1060,9 +1228,12 @@ JS = r"""
     if(typed) typed.addEventListener('change', function(){
       var v = parseFloat(typed.value);
       if(!(v > 0)) return;
-      for(var i=0;i<D.at.length;i++) if(D.at[i].q === v){
+      for(var i=0;i<RUNGS.length;i++) if(RUNGS[i] === v){
         S.q = v; typed.value = ''; go(); return;
       }
+      // Only cost has to go and ask. Time is `each + setup/qty` and is exact
+      // at a quantity nobody baked, so a number typed here is answered where
+      // it stands rather than by a round trip.
       if(D.reload && S.m === 'c'){ location.href = D.reload.replace('%s', v); return; }
       S.q = v; go();
     });
@@ -1088,7 +1259,8 @@ JS = r"""
     // before you have touched anything; the first click is what puts the view
     // in the URL, and from then on a refresh brings it back.
     readURL();
-    if(!D.at.length) S.m = 'w';
+    if(!D.at.length && S.m === 'c') S.m = 'w';
+    if(!D.timed && S.m === 't') S.m = 'w';
     path = resolve(S.z);
     // What the URL asked for may not exist any more; what it resolved to is
     // what is actually on screen, so the state says that rather than the wish.
