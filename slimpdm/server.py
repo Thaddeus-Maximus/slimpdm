@@ -2681,7 +2681,32 @@ class Handler(BaseHTTPRequestHandler):
             return self._regen(route[len("/regen/"):].strip("/"))
         if route.startswith("/browse/"):
             return self._browse(route[len("/browse/"):])
+        if route.startswith("/vault/"):
+            return self._vault_blob(route[len("/vault/"):])
         return self._404()
+
+    def _vault_blob(self, rest: str):
+        """
+        A blob where it actually lies, under `/vault/<patch>/<file>`.
+
+        The pages link artifacts by a path relative to the page --
+        `../../vault/<patch>/SC-A001.V6.pdf` -- because on disk `build/vault-site`
+        sits two levels under the repo root and that path is the file. Served,
+        the same page lives at `/browse/vault/...`, so the browser resolves the
+        link to `/vault/...`: a URL nothing answered, and every artifact link on
+        every part page 404'd. Serve the vault at the URL the links already name
+        rather than rewriting a link that is right on disk.
+
+        Read-only, and guarded: the vault is write-once, and a request must not
+        walk out of it.
+        """
+        root = paths.vault_dir()
+        target = root / rest
+        if not rest or not _inside(root, target) or not target.is_file():
+            return self._404(f"not in the vault: {rest}")
+        ctype, _enc = mimetypes.guess_type(str(target))
+        self._send(target.read_bytes(), 200,
+                   ctype or "application/octet-stream")
 
     def _regen(self, name: str):
         """
