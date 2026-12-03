@@ -35,6 +35,10 @@ vault has never frozen cannot be pinned, and is reported as a problem rather
 than dropped from the BOM -- a build that quietly shortened an assembly's
 contents would be the one failure this must not have.
 
+**`drawing-package: true` also writes one PDF of every drawing** --
+`build/V6TEST/V6TEST.drawings.pdf`, ordered root-first down the BOM and
+bookmarked by part number. See `drawings.py`.
+
 Three conventions, so the file says as little as possible:
 
   - **The spec names the release.** `V6TEST.build.yaml` compiles to
@@ -70,6 +74,7 @@ class Spec(NamedTuple):
     path: Path
     name: str
     children: bool = True   # walk the reference closure, or build only `sources`
+    drawing_package: bool = False  # also write <name>.drawings.pdf, every drawing in one
 
 
 def looks_like_spec(arg: str) -> bool:
@@ -163,7 +168,11 @@ def load(path: str) -> Spec:
     if not isinstance(children, bool):
         raise ValueError("`children:` must be true or false")
 
-    unknown = set(data) - {"sources", "output", "children"}
+    drawing_package = data.get("drawing-package", False)
+    if not isinstance(drawing_package, bool):
+        raise ValueError("`drawing-package:` must be true or false")
+
+    unknown = set(data) - {"sources", "output", "children", "drawing-package"}
     if unknown:
         # Refuse rather than ignore. A misspelled key in the file that decides
         # what gets built should not fail silently.
@@ -175,4 +184,5 @@ def load(path: str) -> Spec:
         path=p,
         name=name,
         children=children,
+        drawing_package=drawing_package,
     )

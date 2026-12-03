@@ -130,6 +130,23 @@ def main(argv=None) -> int:
         action="store_false",
         help="skip generating index.html for the staging directory",
     )
+    ex.add_argument(
+        "--drawing-package",
+        dest="drawing_package",
+        action="store_true",
+        default=None,
+        help="also write <name>.drawings.pdf, every drawing in one file "
+        "(a spec turns this on with `drawing-package: true`)",
+    )
+
+    dw = sub.add_parser(
+        "drawings",
+        help="concatenate a build's drawing PDFs into <name>.drawings.pdf, "
+        "root-first down the BOM, bookmarked by part number",
+    )
+    dw.add_argument("dir", help="a build directory, e.g. build/V6")
+    dw.add_argument("--name", default=None,
+                    help="file name stem; default is the directory's name")
 
     cp = sub.add_parser("compare", help="the review gate: what a merge would change, and what is wrong")
     cp.add_argument("dir", nargs="?", default="build/export")
@@ -453,10 +470,20 @@ def main(argv=None) -> int:
                 dry_run=args.dry_run,
                 build_site=args.build_site,
                 children=args.children,
+                drawing_package=args.drawing_package,
             )
         except api.Refused as exc:
             print(exc)
             return 2
+        except Exception as exc:
+            print(f"{exc}")
+            return 2
+
+    if args.cmd == "drawings":
+        from . import api
+
+        try:
+            return api.drawings(args.dir, name=args.name)
         except Exception as exc:
             print(f"{exc}")
             return 2

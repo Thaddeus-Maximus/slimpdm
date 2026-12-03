@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 # comtypes is Windows-only and only the SolidWorks half needs it. Marking it
 # lets the read-only half -- compare, site, publish, weight, cost, fetch --
 # install on Linux, which is what a server generating the published site is.
-dependencies = ["comtypes; sys_platform == 'win32'", "PyYAML", "Pillow"]
+dependencies = ["comtypes; sys_platform == 'win32'", "PyYAML", "Pillow", "pypdf"]
 
 [project.scripts]
 slimpdm = "slimpdm.cli:main"

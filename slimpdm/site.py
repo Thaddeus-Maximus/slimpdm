@@ -1050,6 +1050,12 @@ def render_release_index(d, recs, export, thumbs, page) -> str:
         + "".join(f"<li>{_esc(p)}</li>" for p in problems)
         + "</ul></div>"
     ) if problems else ""
+    packets = sorted(d.glob("*.drawings.pdf"))
+    packet_html = (
+        '<p class="links">' + " &middot; ".join(
+            f'<a href="{_rel(q, page)}">{_esc(q.name)}</a>' for q in packets)
+        + " &mdash; every drawing in one PDF</p>"
+    ) if packets else ""
     assemblies = sum(1 for r in recs.values() if r.get("bom"))
     n_art = sum(1 for r in recs.values() for f in r.get("files", [])
                 if f.get("role") in ("step", "pdf", "dxf", "png"))
@@ -1062,6 +1068,7 @@ def render_release_index(d, recs, export, thumbs, page) -> str:
   <li><b>{n_art}</b><span>artifacts</span></li>
   <li><b>{len(roots)}</b><span>roots</span></li>
 </ul>
+{packet_html}
 {problems_html}
 <h2>Structure</h2>
 {tree_html}

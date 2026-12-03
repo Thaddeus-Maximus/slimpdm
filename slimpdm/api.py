@@ -88,13 +88,15 @@ def compile(
     dry_run: bool = False,
     build_site: bool = True,
     children: Optional[bool] = None,
+    drawing_package: Optional[bool] = None,
 ) -> int:
     """
     CAD -> a staging directory: index, BOM, and STEP/PDF/DXF/PNG.
 
     `children` overrides the spec's `children:` key; None leaves it alone.
+    `drawing_package` likewise overrides `drawing-package:` -- write <name>.drawings.pdf.
     """
-    from . import derive as derivemod, export, titleblock
+    from . import titleblock
 
     # Normalized here, at the one point both front ends pass through, so a bad
     # date fails before SolidWorks opens rather than an hour in. Refused rather
@@ -112,9 +114,49 @@ def compile(
         print(f"{s.path.name}: {s.name} <- {len(sources)} sources")
     if children is None:
         children = s.children if s is not None else True
+    if drawing_package is None:
+        drawing_package = s.drawing_package if s is not None else False
+    packet_name = s.name if s is not None else None
 
     roles = set(only.split(",")) if only else None
     recover_dirs = recovery_dirs(recover, recover_released)
+
+    packet = drawing_package and not dry_run and not no_derive
+    # The site is held back when a packet is wanted, so the page it writes can
+    # link a file that exists rather than one that is about to.
+    rc = _compile(sources, outdir, derive_only=derive_only, no_derive=no_derive,
+                  recover_dirs=recover_dirs, roles=roles, marks=marks,
+                  dry_run=dry_run, limit=limit,
+                  build_site=build_site and not packet, children=children)
+    if rc == 2 or not packet:
+        return rc
+
+    # After the artifacts, from the artifacts: the packet is the PDFs already
+    # on disk, concatenated. Made even when the compile reported problems -- a
+    # build with one failed drawing still has seventy good ones to read -- but
+    # a failure here never changes the compile's exit code, since every file
+    # it is made from is already written.
+    from . import drawings as drawingsmod
+
+    print()
+    try:
+        drawingsmod.combine(outdir, packet_name)
+    except Exception as exc:
+        print(f"drawings pdf failed: {type(exc).__name__}: {exc}")
+    if build_site and not derive_only:
+        from . import site as _site
+
+        print()
+        try:
+            _site.run(str(outdir))
+        except Exception as exc:
+            print(f"site generation failed: {type(exc).__name__}: {exc}")
+    return rc
+
+
+def _compile(sources, outdir, *, derive_only, no_derive, recover_dirs, roles,
+             marks, dry_run, limit, build_site, children) -> int:
+    from . import derive as derivemod, export
 
     if derive_only:
         # Resume: the index is already there, only the artifacts are missing.
@@ -139,6 +181,13 @@ def compile(
         build_site=build_site,
         children=children,
     )
+
+
+def drawings(directory: str, name: Optional[str] = None) -> int:
+    """Every drawing PDF in a build directory, in one file. See drawings.py."""
+    from . import drawings as drawingsmod
+
+    return 0 if drawingsmod.combine(directory, name) else 1
 
 
 def compare(directory: str) -> int:

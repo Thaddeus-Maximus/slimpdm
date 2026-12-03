@@ -95,12 +95,22 @@ Everything except the tool's own output (`build/`, `vault/`, `tmp/`, `quotes/`)
 is searched, and a bare filename resolves by search, saying so if two of them
 match.
 
+**`drawing-package: true` in a spec also writes one PDF of every drawing** —
+`build/V6TEST/V6TEST.drawings.pdf`, linked from the build's page. Ordered
+root-first down the BOM (an assembly's drawing, then its children's), one
+bookmark per part number, a drawing shared by several configurations included
+once. It is concatenated from the per-part PDFs already in the build, never
+re-rendered, and no record names it, so `merge` leaves it behind.
+`compile --drawing-package` does the same without a spec; `slimpdm drawings build/V5`
+makes one for a build that already exists.
+
 A staging directory is the unit of work, and it is also a perfectly good deliverable on
 its own — for a development release, `compile` alone is the whole job.
 
 | Verb | Needs SolidWorks | Does |
 |---|---|---|
 | `compile` | yes | walk the reference closure, index it, and produce STEP/PDF/DXF/PNG |
+| `drawings` | no | concatenate a build's drawing PDFs into `<name>.drawings.pdf` |
 | `compare` | no | diff a staging directory against the vault; refuses to let bad data through |
 | `merge` | no | apply it to the vault as new revisions |
 | `fetch` | only for `--open` | materialize a revision and everything it pins, read-only |
@@ -1018,6 +1028,7 @@ slimpdm/
       api.py            the ONLY place operations are orchestrated
       jobs.py           one worker, one queue
       spec.py           build specs
+      drawings.py       one PDF of every drawing in a build
       titleblock.py     what goes into a drawing's title block at PDF time
       kicad.py          KiCAD projects as parts
       rollup.py         nested-BOM traversal: weight, cost, counts
